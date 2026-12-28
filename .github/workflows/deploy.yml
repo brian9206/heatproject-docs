@@ -30,19 +30,9 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Determine site URL and base path
-        id: site
-        shell: bash
-        run: |
-          repo="${GITHUB_REPOSITORY#*/}"
-          owner="${GITHUB_REPOSITORY%/*}"
-          if [[ "$repo" == *.github.io ]]; then
-            echo "base_path=" >> "$GITHUB_OUTPUT"
-            echo "site_url=https://${owner}.github.io" >> "$GITHUB_OUTPUT"
-          else
-            echo "base_path=/${repo}" >> "$GITHUB_OUTPUT"
-            echo "site_url=https://${owner}.github.io/${repo}" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v5
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -50,8 +40,8 @@ jobs:
       - name: Build static site
         run: pnpm build
         env:
-          NEXT_PUBLIC_BASE_PATH: ${{ steps.site.outputs.base_path }}
-          NEXT_PUBLIC_SITE_URL: ${{ steps.site.outputs.site_url }}
+          NEXT_PUBLIC_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          NEXT_PUBLIC_SITE_URL: ${{ steps.pages.outputs.base_url }}
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

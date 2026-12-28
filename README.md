@@ -26,12 +26,7 @@ pnpm preview
 
 請在 GitHub 儲存庫的 **Settings → Pages → Build and deployment** 將 **Source** 設為 **GitHub Actions**。
 
-工作流程會自動推算 `NEXT_PUBLIC_BASE_PATH` 與 `NEXT_PUBLIC_SITE_URL`：
-
-- 專案頁面（`<owner>/<repo>`）：base path 為 `/<repo>`
-- 使用者／組織頁面（`<owner>.github.io`）：base path 為空
-
-如需自訂網域，請於建置時將 `NEXT_PUBLIC_BASE_PATH` 設為空並設定 `NEXT_PUBLIC_SITE_URL`。
+工作流程透過 `actions/configure-pages` 自動取得 `NEXT_PUBLIC_BASE_PATH` 與 `NEXT_PUBLIC_SITE_URL`，支援專案頁面（`/<repo>`）、使用者／組織頁面與自訂網域。
 
 ## 目錄結構
 
