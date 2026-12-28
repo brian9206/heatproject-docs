@@ -26,6 +26,20 @@ HEAT 伺服器由多個獨立處理程序組成，分別負責版本更新、帳
                  └─► 日誌服務    :00000
 ```
 
+## 服務關聯
+
+<Mermaid
+  chart={`
+flowchart LR
+  Client[客戶端] --> Upgrade[更新服務]
+  Client --> Auth[驗證服務]
+  Client --> Lobby[大廳服務]
+  Lobby --> Game[遊戲伺服器]
+  Lobby --> Log[日誌服務]
+  Game --> Lobby
+`}
+/>
+
 ## 處理程序一覽
 
 | 服務 | 角色 | 通訊埠 | 狀態 |
