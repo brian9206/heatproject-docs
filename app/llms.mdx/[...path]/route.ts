@@ -6,10 +6,7 @@ export const dynamicParams = false;
 
 export async function GET(_req: Request, { params }: RouteContext<'/llms.mdx/[...path]'>) {
   const { path } = await params;
-  const file = path.join('/');
-  const target = file.endsWith('.md') ? `/${file}` : `/${file}.md`;
-
-  return (await docsLlms.serve(target)) ?? new Response(null, { status: 404 });
+  return (await docsLlms.serve(`/${path.join('/')}`)) ?? new Response(null, { status: 404 });
 }
 
 export async function generateStaticParams() {
@@ -17,7 +14,7 @@ export async function generateStaticParams() {
   for (const file of await docsLlms.files()) {
     // `/llms.txt` and `/llms-full.txt` have their own routes
     if (!/^\/llms(-full)?\.txt$/.test(file)) {
-      params.push({ path: decodeURI(file).slice(1).replace(/\.md$/, '').split('/') });
+      params.push({ path: decodeURI(file).slice(1).split('/') });
     }
   }
   return params;

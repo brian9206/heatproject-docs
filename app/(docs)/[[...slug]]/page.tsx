@@ -11,6 +11,7 @@ import {
 import { createRelativeLink } from 'fumadocs-ui/mdx';
 import { getMDXComponents } from '@/components/mdx';
 import { source } from '@/lib/source';
+import { withBasePath } from '@/lib/base-path';
 import { getPageImageUrl } from '@/lib/shared';
 
 export default async function Page(props: PageProps<'/[[...slug]]'>) {
@@ -19,7 +20,9 @@ export default async function Page(props: PageProps<'/[[...slug]]'>) {
   if (!page) notFound();
 
   const { body: MDX, toc } = await page.data.load();
-  const markdownUrl = page.url === '/' ? '/index.md' : `${page.url}.md`;
+  const markdownUrl = withBasePath(
+    page.url === '/' ? '/llms.mdx/index.md' : `/llms.mdx${page.url}.md`,
+  );
 
   return (
     <DocsPage toc={toc} full={page.data.full}>
