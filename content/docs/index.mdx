@@ -1,13 +1,52 @@
 ---
-title: Hello World
-description: Your first document
+title: 總覽
+description: HEAT Project（火線任務）研究資料彙編的起點與導覽。
 ---
 
-Welcome to the docs! You can start writing documents in `/content/docs`.
+import { Step, Steps } from 'fumadocs-ui/components/steps';
 
-## What is Next?
+<Callout type="warn" title="佔位內容">
+  本站目前為版面示範，內文多為佔位資料，正式研究內容將逐步補上。
+</Callout>
+
+歡迎來到 **HEAT Project 研究彙編**。本文件整理「火線任務」（Fire Team / HEAT）伺服器端與客戶端的分析資料，
+涵蓋服務架構、資料庫、通訊協定與相關名詞，方便查閱與交叉比對。
+
+## 內容導覽
 
 <Cards>
-  <Card title="Learn more about Next.js" href="https://nextjs.org/docs" />
-  <Card title="Learn more about Fumadocs" href="https://fumadocs.dev" />
+  <Card
+    title="伺服器架構"
+    description="各服務處理程序的角色、通訊埠與啟動關係。"
+    href="./architecture"
+  />
+  <Card
+    title="資料庫"
+    description="資料表結構、預存程序與資料流。"
+    href="./database"
+  />
+  <Card
+    title="網路協定"
+    description="登入、大廳與遊戲封包的格式與流程。"
+    href="./protocol"
+  />
+  <Card
+    title="術語表"
+    description="研究過程中出現的縮寫與專有名詞。"
+    href="./glossary"
+  />
 </Cards>
+
+## 彙編原則
+
+<Steps>
+  <Step title="以二進位證據為基準">
+    逐一記錄檔案、位址與字串來源，確保結論可追溯。
+  </Step>
+  <Step title="區分事實與推測">
+    明確標示已驗證的行為與待確認的假設。
+  </Step>
+  <Step title="持續補充與校正">
+    新版本的發現會同步更新既有頁面。
+  </Step>
+</Steps>

@@ -1,6 +1,6 @@
-import { source } from '@/lib/source';
 import { notFound } from 'next/navigation';
 import { generateOGImage } from 'fumadocs-ui/og';
+import { source } from '@/lib/source';
 import { appName, getPageImageUrl } from '@/lib/shared';
 
 export const revalidate = false;
@@ -19,7 +19,6 @@ export async function GET(_req: Request, { params }: RouteContext<'/og/docs/[...
 
 export function generateStaticParams() {
   return source.getPages().map((page) => ({
-    lang: page.locale,
     slug: getPageImageUrl(page).segments,
   }));
 }

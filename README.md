@@ -1,45 +1,30 @@
-# docs
+# HEAT Project 研究彙編
 
-This is a Next.js application generated with
-[Create Fumadocs](https://github.com/fuma-nama/fumadocs).
+以 [Fumadocs](https://fumadocs.dev) 與 Next.js 建置的文件網站，語言為繁體中文（香港）。
 
-Run development server:
+## 開發
 
 ```bash
-npm run dev
-# or
+pnpm install
 pnpm dev
-# or
-yarn dev
 ```
 
-Open http://localhost:3000 with your browser to see the result.
+開啟 <http://localhost:3000> 即可瀏覽文件（首頁直接顯示文件內容，不設獨立落地頁）。
 
-## Explore
+## 目錄結構
 
-In the project, you can see:
+| 路徑 | 說明 |
+| --- | --- |
+| `app/(docs)` | 文件版面與萬用路由（網站根目錄） |
+| `app/api/search` | 站內搜尋 API |
+| `content/docs` | MDX 文件內容與 `meta.json` 導覽設定 |
+| `lib/source.ts` | 內容來源與頁面樹 |
+| `lib/layout.shared.tsx` | 版面選項與繁體中文（香港）介面翻譯 |
+| `app/global.css` | 深色主題、橙色主色與版面樣式 |
 
-- `lib/source.ts`: Code for content source adapter, [`loader()`](https://fumadocs.dev/docs/headless/source-api) provides the interface to access your content.
-- `lib/layout.shared.tsx`: Shared options for layouts, optional but preferred to keep.
+## 建置
 
-| Route                     | Description                                            |
-| ------------------------- | ------------------------------------------------------ |
-| `app/(home)`              | The route group for your landing page and other pages. |
-| `app/docs`                | The documentation layout and pages.                    |
-| `app/api/search/route.ts` | The Route Handler for search.                          |
-
-### Fumadocs MDX
-
-Collections are defined with the [Macro API](https://fumadocs.dev/docs/mdx/macro) in `lib/source.ts`.
-
-Read the [Introduction](https://fumadocs.dev/docs/mdx) for further details.
-
-## Learn More
-
-To learn more about Next.js and Fumadocs, take a look at the following
-resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js
-  features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-- [Fumadocs](https://fumadocs.dev) - learn about Fumadocs
+```bash
+pnpm build
+pnpm start
+```
