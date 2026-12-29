@@ -1,4 +1,14 @@
 {
   "title": "資料庫",
-  "pages": ["index", "authsvr"]
+  "pages": [
+    "index",
+    "authsvr",
+    "heatsvr-characters",
+    "heatsvr-social-ranking",
+    "heatsvr-items-lobby",
+    "heatsvr-archives",
+    "heatsvrlog",
+    "upgradesvr",
+    "stored-procedures"
+  ]
 }

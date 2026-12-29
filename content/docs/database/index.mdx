@@ -1,5 +1,224 @@
 ---
-title: Database
-description: Test
+title: "Database Overview"
+description: "Database Overview"
 ---
-Test overview
+
+<Callout type="warn" title="Version note">
+
+This section is based on the 1.6 server side leaked in 2004 (1.6-based analysis). Column definitions and row data come from restoring the SQL Server 2014 backups in `db/*_2014.bak` of a 1.6 deployment and scripting them out, cross-checked against the 1.6 server binaries via REA. 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
+
+</Callout>
+
+The HEAT Project server side persists data to four **Microsoft SQL Server** databases over ODBC (`ODBC32.dll`, wrapped by `libdb40.dll`). There are **zero foreign keys**, **zero `CHECK` constraints**, **no user views, triggers, or functions** across all four databases — relationships and lifecycle rules live in application code (`LobbySvr.exe`, `AuthSvr.exe`, etc.) and **60 game stored procedures**.
+
+**How this reference was built:**
+- **Exact structure (types, lengths, nullability, defaults, `IDENTITY`, primary keys, indexes):** restored `db/authsvr_2014.bak`, `db/heatsvr_2014.bak`, `db/heatsvrlog_2014.bak` and `db/upgradesvr_2014.bak` (SQL Server 2014 backups, internal version `782`) into SQL Server 2019, exported full schema DDL with `mssql-scripter` and cross-checked `sys.tables` / `sys.columns` / `sys.types` / `sys.default_constraints` / `sys.indexes` metadata.
+- **Possible values & meanings:** read from stored procedure bodies (`OBJECT_DEFINITION`), live column value distributions in the backup data, inline SQL strings and decompiled code from the 1.6 server binaries (`LobbySvr.exe`, `AuthSvr.exe`, `UpgradeSvr.exe`, `LMSvr.exe` via REA), `DoobicServer` analysis results, and client `cshell.dll` skill-table strings.
+- **Completeness:** every user table in those four backups is documented below with **all** of its columns. Tables that appear in 1.6 binary SQL or procedure bodies but are **absent** from the 2014 backups (`medalbase`, `delfileversion`, `AuthSvr.em_tran`) are also documented in clearly marked subsections with their known columns and where their definitions came from.
+
+## The Four Databases
+
+| Database | Backup file (`db/`) | User tables (game) | Game stored procedures | Main contents |
+| --- | --- | --- | --- | --- |
+| `authsvr` | `authsvr_2014.bak` (~4 MB) | 9 (+ `dtproperties`) | 17 | `AccountMain` accounts, `AuthLog` open sessions, `AuthLogOut` session archive, import staging and Korean legacy auth tables |
+| `heatsvr` | `heatsvr_2014.bak` (~17 MB) | 29 (+ `dtproperties`) | 36 | `CharMain` characters, `NewCharInven` items, `CharSkill`, `CharMedal`, `CharFriend`, `ClanMain`, rankings, shop/items, drops, `AuthLog` online state, legacy billing tables |
+| `heatsvrlog` | `heatsvrlog_2014.bak` (~47 MB) | 7 (+ `dtproperties`) | 7 | `GameLog`, `GameRoomLog`, `CheatCharLog`, `SelItemLog`, `ClanGameLog`, `GenItemLog`, `TradeItemLog` audit logs |
+| `upgradesvr` | `upgradesvr_2014.bak` (~3 MB) | 4 (+ `dtproperties`) | 0 | `FileFtp` patch mirrors, `FileVerIndex` versions, `FileVersion` update manifest, `Test` table |
+
+## How Services Connect (DSN & Database Matrix)
+
+Binary DSN connection strings, `.ini` files and decompiled ODBC wrappers show that a service's **ODBC DSN default database** decides which physical database an unqualified table or proc name resolves to:
+
+| Service / binary | ODBC / DSN connection info (observed) | Target database(s) | Access notes |
+| --- | --- | --- | --- |
+| `AuthSvr.exe` | `[AuthDB]` `Database = authsvr` (`authsvr.ini`); `DSN=AuthSvr;UID=AuthSvr;PWD=%s`, `DSN=%s;UID=%s;PWD=%s`; `[ChnLoginDB]` `DSN = authsvr`; `[ChnCertiDB]` `DSN = HeatSvr` | `authsvr` + `heatsvr` (via `ChnCertiDB` DSN `HeatSvr`) | Inline SQL on `AccountMain` and `authlog`; `EXEC HeatGame_GET_AUTH`, `HeatGame_GET_AUTH_CHN`, `GetIsDuplUser` (`authsvr`); `EXEC HEATGAME_GET_GAMEROOM_CHN` runs on `ChnCertiDB` (`DSN = HeatSvr` → `heatsvr`, where that proc and `t_certificate` live). |
+| `LobbySvr.exe` | `DSN=HeatSvr;UID=HeatSvr;PWD=%s` and `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` literals in binary; `[HeatDB]` `Database = heatsvr` in `lobbysvr.ini` | `heatsvr` (main) + `heatsvrlog` (`HeatSvrLog` DSN) | Two distinct DSN connection strings in binary. Business tables/procs run against `heatsvr`; log procs (`SetGameLog`, `SetItemLogSP`, `SetCheatCharLogSP`, `SetClanGameLog`, `SetGenItemLog`, `GetIdxOfGame`) and inline `insert into TradeItemLog` target **`heatsvrlog`**. Also has legacy `authlog` session strings shaped for `authsvr.AuthLog` — see `authsvr` and `heatsvr` `AuthLog` notes. Operator `LobbySvr(...)` variant `.exe` files share the same SQL strings. |
+| `LMSvr.exe` | Single 10-connection ODBC pool formatted as `DSN=%s;UID=%s;PWD=%s` from `LMsvr.ini` **`[ChnLogDB]`** (`DSN`, `UID`, `PWD` keys) | Determined by `ChnLogDB` DSN default DB (shipped ini: `DSN = HeatSvr`) | Calls `HEATGAME_LOGIN_CHN`, `HEATGAME_LOGOUT_CHN`, `ResetAuthLog`, `GetLastIdx`, `ResetLobbySvr`, `NewSetLogChar`, `NewSetAuthLogOutChar`, `CallDacom` — all on that one pool (see pitfall note below). |
+| `UpgradeSvr.exe` | `DSN=UpgradeSvr;UID=UpgradeSvr;PWD=...` literal in binary; `upgradesvr.ini` `[DB]` `Database = upgradesvr` | `upgradesvr` | Inline `SELECT` from `fileftp`, `fileversion`, `delfileversion`, `FILEVERINDEX` (`FileVerIndex`). No stored procedures in `upgradesvr`. |
+| `LogSvr.exe` | Links `ODBC32.dll`; contains both `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` and `DSN=HeatSvr;UID=HeatSvr;PWD=%s` strings | `heatsvrlog` (and `HeatSvr` DSN string present) | Receives log reports from Lobby/Game servers on TCP 20001 and links log DSNs; no inline table SQL literals were found in its strings. |
+| `ServiceManager.exe` | Admin console DB connections | `authsvr` + `heatsvr` | Inline SQL on `accountmain`, `authlog` (`authsvr`), and `charmain`, `newcharinven`, `TodayMsg` (`heatsvr`). |
+| `DoobicServer.exe`, `server.dll`, `game/CShell.dll` | None (no ODBC / SQL literals) | None | Game server never touches SQL Server directly; it reports results over TCP to `LobbySvr.exe` (and `LaunchSvr.exe` / `Starter.exe` manage processes, not game tables). |
+
+<Callout type="warn" title="LMSvr DSN / INI pitfalls (verified in LMsvr.ini and LMSvr.exe)">
+
+1. **Section name vs target DB:** LMSvr's pool is built from `[ChnLogDB]`, but the shipped `LMsvr.ini` sets `DSN = HeatSvr` — which is also the DSN name for `heatsvr`. All of LMSvr's `EXEC` calls go through this single pool. However `ResetAuthLog`, `GetLastIdx`, `NewSetLogChar`, `NewSetAuthLogOutChar`, `ResetLobbySvr` and `CallDacom` exist **only in `authsvr`**, whereas `HEATGAME_LOGIN_CHN`/`HEATGAME_LOGOUT_CHN` exist in both `authsvr` and `heatsvr` with different bodies. If the DSN resolves to `heatsvr`, only the `HEATGAME_*` calls find their procs and the housekeeping `EXEC`s fail (gameplay still runs because LMSvr is not a login gate). If the deployment instead points that DSN's default DB to `authsvr`, housekeeping works and `HEATGAME_LOGIN_CHN` runs the `authsvr` version (updating `nLobbySvrID` instead of `nstat`).
+2. **Key name mismatch:** `LMSvr.exe` reads profile keys **`DSN`**, **`UID`**, **`PWD`** (`GetPrivateProfileStringA` strings at `0x4244fc` `DSN`, `0x4244ec` `UID`, `0x4244e8` `PWD`), while shipped `LMsvr.ini` uses **`Passwd`** and leaves `UID` empty. That produces `UID`/`PWD` defaults (empty strings) unless the ini is corrected or the DSN uses integrated security.
+
+</Callout>
+
+## Logical Relationships (Application-Enforced, No FK Constraints)
+
+<Mermaid
+  chart={`
+flowchart LR
+  subgraph authsvr_DB["authsvr database"]
+    AM["AccountMain (chAccountName PK)"]
+    AL["AuthLog (open when tDisconnect = 0)"]
+    ALO["AuthLogOut (closed archive)"]
+  end
+
+  subgraph heatsvr_DB["heatsvr database"]
+    CM["CharMain (chcharname PK)"]
+    CI["NewCharInven (nitemID00..46)"]
+    CS["CharSkill"]
+    CMd["CharMedal"]
+    CF["CharFriend"]
+    CL["ClanMain (nClanID)"]
+    IB["ItemBase (nID PK)"]
+    HS["AuthLog in heatsvr (chAccount PK, nstat)"]
+  end
+
+  subgraph heatsvrlog_DB["heatsvrlog database"]
+    GL["GameLog / GameRoomLog"]
+    SL["SelItemLog / TradeItemLog / GenItemLog"]
+    CLg["CheatCharLog / ClanGameLog"]
+  end
+
+  AM -->|"account name link"| CM
+  CM -->|"chcharname / chCharName"| CI
+  CM -->|"chCharName"| CS
+  CM -->|"chCharName"| CMd
+  CM -->|"owner name / friend name"| CF
+  CL -->|"nClanID (1 / 0 / 2 stat)"| CM
+  IB -->|"nID stored in nitemIDxx"| CI
+  AL -->|"NewSetAuthLogOutChar / ResetAuthLog"| ALO
+  LS["LobbySvr.exe via HeatSvrLog DSN"] -->|"SetGameLog / GetIdxOfGame"| GL
+  LS -->|"SetItemLogSP / inline TradeItemLog"| SL
+  LS -->|"SetCheatCharLogSP / SetClanGameLog"| CLg
+`}
+/>
+
+## Conventions & Pitfalls (Read Before Using the Tables)
+
+- **Value sentinels:**
+  - `-1` is the standard "empty / unset / none" sentinel for integer ID and slot columns (`nitemIDxx`, `nSkillIDxx`, `nMedalIDxx`, `nHotKeyIDx`, `nPassiveIDx`, `nClanID`, `nLimitLevel` on rooms). In `NewCharInven.nitemID22`, `-255` also appears on 266 rows as a special marker.
+  - **`DEFAULT (0)` on `datetime` / `smalldatetime` means `1900-01-01 00:00:00`** in SQL Server (day zero of the datetime epoch), **not** NULL and not 1970-01-01. The code uses it as an "unset" marker: `tDisconnect = 0` = open session / online, `tDelete = 0` = not soft-deleted, `AuthLogOut.tConnect = 0` = connect time never populated.
+  - String defaults are often `'none'` or `'noname'` (`N'none'`, `'noname'`) rather than `NULL`, and many columns are `NOT NULL DEFAULT (...)` with defaults applied at insert time by SQL Server when omitted from the `INSERT` column list.
+- **Composite primary keys:** 10+ tables declare composite primary keys spanning many columns (including `idx` `IDENTITY` and defaulted status columns — e.g. `ClanGameLog` has all 15 columns in its PK). `PK` in the `Key` column below marks **declared schema PK membership** (from `sys.index_columns` where `is_primary_key = 1`), not necessarily the single-column business key. Each table's summary explains the key actually used by code.
+- **Mixed column collations in `heatsvr`:** all four databases have default collation `Korean_Wansung_CI_AS`, and most `char`/`varchar` columns inherit it. Five string columns were created with **Chinese collations** instead (flagged individually in their rows):
+  - `CharMain.chcharname` — `Chinese_PRC_Stroke_CI_AS`
+  - `CharMain.chaccount` — `Chinese_Taiwan_Stroke_CI_AS`
+  - `CharMainLog.chcharname` — `Chinese_Taiwan_Stroke_CI_AS`
+  - `CharMainLog.chaccount` — `Chinese_Taiwan_Stroke_CI_AS`
+  - `CharMedal.chCharName` — `Chinese_PRC_CI_AS`
+  Joining two `varchar`/`nvarchar` columns that have **different** collations with `=` fails on SQL Server with error `468` ("Cannot resolve the collation conflict...") — we hit this directly on restored data when joining `CharMain.chcharname` to other tables. In manual joins, write `ON a.col = b.col COLLATE DATABASE_DEFAULT` (or an explicit matching collation). Cross-table joins in the game procs are rare; LobbySvr joins in application memory instead.
+- **Case-insensitive identifiers:** SQL Server collation is case-insensitive (`CI`), so `charmain` = `CharMain` and `UpdateCharSKill` = `UpdateCharSkill`. Column/table names below keep exact casing from the schema metadata.
+- **Literal tab characters in strings:** `ItemBase.chitemName` (all 68 rows) and `ChannelBase.chChannelName` (all 20 rows) store strings wrapped in **literal TAB (`\t`) characters**, e.g. `\tM4F1\t` and `\t無限頻道\t`. Trim tabs when displaying or comparing them.
+- **`nvarchar` (Unicode) vs `varchar` (ANSI):** many name/message columns are `nvarchar` and queried with `N'%s'`, while passwords, IPs, FTP fields and item codes use `varchar`. Two procs (`CharSkillLog.chCharName` `varchar(24)`) narrow character names — wide names can be truncated in that archive table.
+- **No binary `EXEC` strings vs scheduled jobs:** several maintenance/ranking procs (`CharRankDay`, `DayCharRankExpKill`, `DeleteCharWeekly`, `ClanDayReset`, `RollbackClan`, `CharRankDay`, etc.) have **no** `EXEC` string in any shipped `.exe` — they were designed to be invoked by external SQL Server Agent jobs, admin scripts, or operator SQL sessions.
+- **IDE metadata objects omitted:** every backup also contains `dtproperties` (1 table) and 31 `dt_*` procedures (`dt_adduserobject`, `dt_checkoutobject`, `dt_verstamp006`, etc. — 124 `dt_*` procs total across the 4 databases). These are Microsoft Visual Database Tools / SQL Server Enterprise Manager design-time source-control artifacts, not game schema, and are not listed in the game tables/procs counts above.
+- **Plaintext credentials & SQL injection risk:** passwords in `AccountMain.chPassword`, `FileFtp.chFtpUserPW` and `gmacc.accpass` (and `.ini` files) are stored in plaintext, and `FileFtp` credentials are sent to clients. All inline SQL and `EXEC` strings are built with `%s`/`%d` formatting rather than parameters (`N'%s'` for Unicode), leaving legacy SQL-injection exposure on user-controlled strings. Real passwords, phone numbers and personal emails from the backups are intentionally **not** reproduced here.
+
+## Reference Pages
+
+Each subpage covers a specific group of tables (or the stored procedures). Use the right-hand table of contents on each page to jump straight to any table name.
+
+| Page | Contents |
+| --- | --- |
+
+| [`authsvr Tables`](/en/database/authsvr) | `authsvr` account database: accounts, sessions, staging, legacy auth + missing em_tran |
+| [`heatsvr — Characters & Skills`](/en/database/heatsvr-characters) | `heatsvr` characters, inventory, skills, medals and change logs |
+| [`heatsvr — Clan, Friends & Ranking`](/en/database/heatsvr-social-ranking) | `heatsvr` friends, clans, channels, rankings and rank streaks |
+| [`heatsvr — Shop, Lobby & Misc`](/en/database/heatsvr-items-lobby) | `heatsvr` shop items, drops, notices, online state, legacy billing + missing medalbase |
+| [`heatsvr — Deletion Archives`](/en/database/heatsvr-archives) | `heatsvr` character deletion archive tables (`Char*Log`) and weekly purge |
+| [`heatsvrlog Tables`](/en/database/heatsvrlog) | `heatsvrlog` audit log database: game, room, item, cheat and clan logs |
+| [`upgradesvr Tables`](/en/database/upgradesvr) | `upgradesvr` patcher database: FTP mirrors, version index, file manifests + delfileversion |
+| [`Stored Procedures`](/en/database/stored-procedures) | All 60 game stored procedures with typed parameters, callers and return values |
+
+## Complete Table Directory
+
+Every game table in the four 2014 backups (plus the binary-referenced tables absent from those backups, marked *absent*) with a direct link to its full column definitions.
+
+### authsvr — `authsvr`
+
+| Table | Link | Columns | Rows in backup | Short description |
+| --- | --- | --- | --- | --- |
+| `authsvr.AccountMain` | [AccountMain](/en/database/authsvr#accountmain) | 6 | 10,447 | Account master table. |
+| `authsvr.AuthLog` | [AuthLog](/en/database/authsvr#authlog) | 10 | 0 | Active login session / session audit table (`authsvr` database). |
+| `authsvr.AuthLogOut` | [AuthLogOut](/en/database/authsvr#authlogout) | 10 | 191 | Closed / archived login-session audit table. |
+| `authsvr.Temp` | [Temp](/en/database/authsvr#temp) | 5 | 0 | Account import staging table. |
+| `authsvr.Game_Temp` | [Game_Temp](/en/database/authsvr#game_temp) | 3 | 4,000 | Legacy game-login staging table. |
+| `authsvr.Login` | [Login](/en/database/authsvr#login) | 7 | 0 | Legacy Korean account authentication table. |
+| `authsvr.OGB_TB_LOGIN_LOG` | [OGB_TB_LOGIN_LOG](/en/database/authsvr#ogb_tb_login_log) | 5 | 0 | Legacy Korean OGB billing/gateway login log table (no PK). |
+| `authsvr.OGB_TB_LOGIN_LOGOUT_LOG` | [OGB_TB_LOGIN_LOGOUT_LOG](/en/database/authsvr#ogb_tb_login_logout_log) | 5 | 0 | Legacy Korean OGB login+logout combined log table (no PK). |
+| `authsvr.OGB_TB_LOGOUT_LOG` | [OGB_TB_LOGOUT_LOG](/en/database/authsvr#ogb_tb_logout_log) | 5 | 0 | Legacy Korean OGB logout-only log table (no PK). |
+
+### heatsvr — `heatsvr-characters`
+
+| Table | Link | Columns | Rows in backup | Short description |
+| --- | --- | --- | --- | --- |
+| `heatsvr.CharMain` | [CharMain](/en/database/heatsvr-characters#charmain) | 46 | 6,365 | Central playable-character master table. |
+| `heatsvr.NewCharInven` | [NewCharInven](/en/database/heatsvr-characters#newcharinven) | 50 | 6,365 | Per-character fixed-column inventory table. |
+| `heatsvr.CharSkill` | [CharSkill](/en/database/heatsvr-characters#charskill) | 34 | 6,365 | Per-character skill, hotkey and passive-skill layout. |
+| `heatsvr.CharMedal` | [CharMedal](/en/database/heatsvr-characters#charmedal) | 13 | 6,365 | Per-character medal list. |
+| `heatsvr.ChangeCharNameLog` | [ChangeCharNameLog](/en/database/heatsvr-characters#changecharnamelog) | 6 | 0 | Audit log of character renames. |
+| `heatsvr.ChangeCharStatLog` | [ChangeCharStatLog](/en/database/heatsvr-characters#changecharstatlog) | 5 | 781 | Audit log of `CharMain.nStat` changes (all rows in backup have `nStat = 1`). |
+
+### heatsvr — `heatsvr-social-ranking`
+
+| Table | Link | Columns | Rows in backup | Short description |
+| --- | --- | --- | --- | --- |
+| `heatsvr.CharFriend` | [CharFriend](/en/database/heatsvr-social-ranking#charfriend) | 7 | 3,310 | Directed friend-list relationships. |
+| `heatsvr.ClanMain` | [ClanMain](/en/database/heatsvr-social-ranking#clanmain) | 16 | 32 | Clan master table. |
+| `heatsvr.ClanJoinWaitCharList` | [ClanJoinWaitCharList](/en/database/heatsvr-social-ranking#clanjoinwaitcharlist) | 5 | 90 | Queue of characters waiting for clan join approval. |
+| `heatsvr.ChannelBase` | [ChannelBase](/en/database/heatsvr-social-ranking#channelbase) | 6 | 20 | Lobby channel catalogue. |
+| `heatsvr.CharRank` | [CharRank](/en/database/heatsvr-social-ranking#charrank) | 41 | 6,365 | Combined ranking snapshot table (`CharRankDay` copies all `CharMain` rows into `CharRank` via `TRUNCATE` + `INSERT`, so row counts match in backup). |
+| `heatsvr.CharRankExp` | [CharRankExp](/en/database/heatsvr-social-ranking#charrankexp) | 42 | 6,148 | EXP-sorted character ranking table (fewer rows than `CharRank` because `CharRankDay` only inserts `nStat = 0 AND nExp <> 0` rows). |
+| `heatsvr.CharRankKill` | [CharRankKill](/en/database/heatsvr-social-ranking#charrankkill) | 42 | 6,148 | Kill-sorted character ranking table. |
+| `heatsvr.RankFirstDayCount` | [RankFirstDayCount](/en/database/heatsvr-social-ranking#rankfirstdaycount) | 5 | 0 | Daily first-place / streak tracking per `(nType, nNation)`. |
+
+### heatsvr — `heatsvr-items-lobby`
+
+| Table | Link | Columns | Rows in backup | Short description |
+| --- | --- | --- | --- | --- |
+| `heatsvr.ItemBase` | [ItemBase](/en/database/heatsvr-items-lobby#itembase) | 9 | 68 | Shop item catalogue. |
+| `heatsvr.GenMapItem` | [GenMapItem](/en/database/heatsvr-items-lobby#genmapitem) | 9 | 154 | Per-map random item drop rules (`14` maps × `11` rules per map in backup). |
+| `heatsvr.GenLevelItem` | [GenLevelItem](/en/database/heatsvr-items-lobby#genlevelitem) | 4 | 19 | Per-level-group item reward probability table (4 `nLevel` groups `0`–`3` in backup). |
+| `heatsvr.TodayMsg` | [TodayMsg](/en/database/heatsvr-items-lobby#todaymsg) | 2 | 1 | Daily announcement / banner message stack. |
+| `heatsvr.gmacc` | [gmacc](/en/database/heatsvr-items-lobby#gmacc) | 4 | 2 | GM (Game Master) account table. |
+| `heatsvr.AuthLog` | [AuthLog](/en/database/heatsvr-items-lobby#authlog) | 7 | 5,833 | Online-account state table in `heatsvr` (different schema from `authsvr.AuthLog`). |
+| `heatsvr.t_certificate` | [t_certificate](/en/database/heatsvr-items-lobby#t_certificate) | 4 | 588 | Paid/certificate user status table. |
+| `heatsvr.T_REJECT_QUEUE` | [T_REJECT_QUEUE](/en/database/heatsvr-items-lobby#t_reject_queue) | 3 | 0 | Rejected-user queue table. |
+| `heatsvr.OGB_TB_LOGIN_LOG` | [OGB_TB_LOGIN_LOG](/en/database/heatsvr-items-lobby#ogb_tb_login_log) | 5 | 0 | Legacy Korean OGB login log table in `heatsvr` (no PK). |
+| `heatsvr.OGB_TB_LOGIN_LOGOUT_LOG` | [OGB_TB_LOGIN_LOGOUT_LOG](/en/database/heatsvr-items-lobby#ogb_tb_login_logout_log) | 5 | 0 | Legacy Korean OGB login+logout log table in `heatsvr` (no PK). |
+| `heatsvr.OGB_TB_LOGOUT_LOG` | [OGB_TB_LOGOUT_LOG](/en/database/heatsvr-items-lobby#ogb_tb_logout_log) | 5 | 0 | Legacy Korean OGB logout log table in `heatsvr` (no PK). |
+
+### heatsvr — `heatsvr-archives`
+
+| Table | Link | Columns | Rows in backup | Short description |
+| --- | --- | --- | --- | --- |
+| `heatsvr.CharMainLog` | [CharMainLog](/en/database/heatsvr-archives#charmainlog) | 41 | 779 | Archive of character master rows purged from `CharMain`. |
+| `heatsvr.CharInvenLog` | [CharInvenLog](/en/database/heatsvr-archives#charinvenlog) | 52 | 779 | Archive of inventories from characters purged by `DeleteCharWeekly`. |
+| `heatsvr.CharSkillLog` | [CharSkillLog](/en/database/heatsvr-archives#charskilllog) | 36 | 779 | Archive of skill layouts from purged characters. |
+| `heatsvr.CharMedalLog` | [CharMedalLog](/en/database/heatsvr-archives#charmedallog) | 15 | 779 | Archive of character medal rows purged from `CharMedal` (same archived-character count as the other three `*Log` tables). |
+
+### heatsvrlog — `heatsvrlog`
+
+| Table | Link | Columns | Rows in backup | Short description |
+| --- | --- | --- | --- | --- |
+| `heatsvrlog.GameLog` | [GameLog](/en/database/heatsvrlog#gamelog) | 25 | 281,980 | Per-character match result log (largest table in the backups). |
+| `heatsvrlog.GameRoomLog` | [GameRoomLog](/en/database/heatsvrlog#gameroomlog) | 13 | 21,468 | Game-room session start log. |
+| `heatsvrlog.CheatCharLog` | [CheatCharLog](/en/database/heatsvrlog#cheatcharlog) | 8 | 40,907 | Anti-cheat violation log. |
+| `heatsvrlog.SelItemLog` | [SelItemLog](/en/database/heatsvrlog#selitemlog) | 6 | 20,846 | High-value shop buy/sell audit log. |
+| `heatsvrlog.ClanGameLog` | [ClanGameLog](/en/database/heatsvrlog#clangamelog) | 15 | 0 | Clan-match result log. |
+| `heatsvrlog.GenItemLog` | [GenItemLog](/en/database/heatsvrlog#genitemlog) | 6 | 0 | Random item-generation audit log. |
+| `heatsvrlog.TradeItemLog` | [TradeItemLog](/en/database/heatsvrlog#tradeitemlog) | 18 | 5,180 | Player-to-player direct trade audit log (**in `heatsvrlog`, not `heatsvr`** — `db.md` grouped it by binary and put it under `heatsvr`). |
+
+### upgradesvr — `upgradesvr`
+
+| Table | Link | Columns | Rows in backup | Short description |
+| --- | --- | --- | --- | --- |
+| `upgradesvr.FileFtp` | [FileFtp](/en/database/upgradesvr#fileftp) | 5 | 1 | Patch download server (FTP) endpoints table. |
+| `upgradesvr.FileVerIndex` | [FileVerIndex](/en/database/upgradesvr#fileverindex) | 4 | 8 | Client version index / known-versions table. |
+| `upgradesvr.FileVersion` | [FileVersion](/en/database/upgradesvr#fileversion) | 11 | 2,786 | Incremental patch file manifest. |
+| `upgradesvr.Test` | [Test](/en/database/upgradesvr#test) | 3 | 0 | Development/test table. |
+
+Binary-referenced tables absent from the 2014 backups:
+
+| Missing table | Documented on | Source of column list |
+| --- | --- | --- |
+| `heatsvr.medalbase` | [medalbase](/en/database/heatsvr-items-lobby#medalbase) | `LobbySvr.exe` SQL string `0x473b38` |
+| `upgradesvr.delfileversion` | [delfileversion](/en/database/upgradesvr#delfileversion) | `UpgradeSvr.exe` SQL string `0x423178` |
+| `authsvr.em_tran` | [em_tran](/en/database/authsvr#em_tran) | `authsvr.CallDacom` proc INSERT body |
+
+Stored procedures reference: [Stored Procedures](/en/database/stored-procedures).

@@ -1,0 +1,142 @@
+---
+title: "upgradesvr 資料表"
+description: "`upgradesvr` 更新資料庫：FileFtp、FileVerIndex、FileVersion、Test 與缺失的 delfileversion。"
+---
+
+<Callout type="warn" title="版本說明">
+
+本節內容以 2004 年外洩的 1.6 伺服器端版本為準（1.6-based 分析）。欄位定義與資料內容來自將 1.6 部署的 SQL Server 2014 備份（`db/*_2014.bak`）還原後匯出的 schema，並以 REA 對照 1.6 伺服器端二進位檔驗證。1.9 從未有公開外洩的伺服器端版本，因此本文件不涵蓋 1.9 的資料庫細節。
+
+</Callout>
+
+`upgradesvr` 是 patch 更新伺服器（`UpgradeSvr`，TCP port `10001`）所使用的資料庫。`db/upgradesvr_2014.bak` 中有 4 張使用者表（`FileFtp`、`FileVerIndex`、`FileVersion`、`Test`），而且**沒有任何預存程序**——`UpgradeSvr.exe` 全部透過 ODBC 以 inline `SELECT` 查詢。
+
+## `UpgradeSvr` 如何使用這些表（REA 驗證的流程）
+
+以下行為全部透過 REA Ghidra 反編譯 `UpgradeSvr.exe` 驗證（啟動載入器 `FUN_004082d3`、位於 `0x406911` 的版本檢查處理函式、版本查詢函式 `FUN_00407d49`/`FUN_00407db4`、更新清單產生器 `FUN_00407450`、刪除清單產生器 `FUN_00408573`）。
+
+### 啟動時載入（ODBC DSN `UpgradeSvr`）
+
+`UpgradeSvr.exe` 用 `DSN=UpgradeSvr;UID=UpgradeSvr;PWD=%s`（密碼從 ini 讀取）建立 10 條 ODBC 連線（`FUN_004082d3` 的 `0..9` 迴圈），接著載入：
+
+| 查詢的表 | 二進位中的 SQL 字串 | 查詢失敗時的啟動行為 | 記憶體中的存放結構 |
+| --- | --- | --- | --- |
+| `FILEVERINDEX`（`FileVerIndex`） | `SELECT chVer,nVer,nBadVer FROM FILEVERINDEX` | **致命**——啟動直接中止（`FUN_004082d3` 回傳 `0`）。 | 固定容量 `100` 的陣列（配置 `0x644` 位元組：列數 + `100 × 16` bytes）。每筆存 `chVer` 字串與 `nVer`、`nBadVer` 整數。 |
+| `fileftp`（`FileFtp`） | `SELECT chFtpAddr,nFtpPort,chFtpUserID,chFtpUserPW FROM fileftp` | 載入 FTP 清單（供輪替分配使用）。 | 紀錄步長 `0x14`（20 位元組）：`chFtpAddr`（`+4`）、`nFtpPort`（`+8`）、`chFtpUserID`（`+0xc`）、`chFtpUserPW`（`+0x10`）。 |
+| `fileversion`（`FileVersion`） | `SELECT nver, chFileName, chFileFolder, chFileNameEx, chFileFolderEx, chRezName, chRezFolder, chFileSize, nComp, nType FROM fileversion` | 載入檔案更新清單陣列。 | 紀錄步長 `0x2c`（44 位元組）：`nVer`、各字串欄位 `chFileName` 至 `chFileSize`（傳送時用 `MultiByteToWideChar` 轉 Unicode）與整數 `nComp`（`+0x24`）、`nType`（`+0x28`）。 |
+| `delfileversion` | `SELECT nver, ... FROM delfileversion`（同樣 10 欄） | **非致命**——查詢失敗時 `FUN_00401de8` 回傳空陣列（列數 `0`）。 | 相同的 `0x2c` 紀錄結構，陣列容量 5,000（配置 `0x35b64` 位元組）。 |
+
+### 版本檢查（launcher 傳 `chVersion` → 回 `0x301a`）
+
+`UpgradeSvr.exe` 以精確 `_strcmp` 在 `FileVerIndex`（`chVer`）清單中查 launcher 傳來的 `chVersion` 字串（`FUN_00407d49` 回傳 `nVer`——找不到為 `-1`；`FUN_00407db4` 回傳 `nBadVer`——找不到為 `0`），並用 `wcscmp`（`FUN_0040a235`）將 `chVersion` 與 `upgradesvr.ini` 的 `[Server] Version`（隨附 ini 為 `Ver_Chn_1.6.7`）比對。共四種 `0x301a` 回應分支：
+
+| 條件（依判斷順序） | `0x301a` 的 `nResult` | 其他回應欄位 | 選擇的 patch 模式 |
+| --- | --- | --- | --- |
+| `chVersion` == ini `[Server] Version` | `0` | `chVersion` = ini 版本字串、FTP 資訊（`chFtpAddr`、`nFtpPort`、`chFtpUserID`、`chFtpUserPW`）、`nListNum`（`FileVersion` 中 `nVer > clientNVer` 的筆數）、`chTodayMessageFile`（ini `[TodayMessage] TMessage`）（此分支**不含** `nListDelNum` 與 `nHttpType`） | Client 版本字串已等於設定的最新目標版本。 |
+| `chVersion` 不在 `FileVerIndex` 中（`clientNVer == -1`） | `2` | `nReason` = `0x33`（51），無其他欄位 | 拒絕——無法辨識的版本字串。 |
+| 在 `FileVerIndex` 中且 `nBadVer == 0` | `1` | `chVersion` = ini 版本字串、FTP 資訊、`nListNum`（`nVer > clientNVer` 的 `FileVersion` 筆數）、`nListDelNum`（`nVer > clientNVer` 的 `delfileversion` 筆數，經 `FUN_00407f13`）、`chTodayMessageFile`、`nHttpType`（ini `[Server] nHttpType`，預設 `0`） | **直接更新（累進 patch）**：一次套用所有比 client `nVer` 新的檔案更新與刪除。 |
+| 在 `FileVerIndex` 中且 `nBadVer != 0` | `1` | 回傳的目標 `chVersion` 改為 **`nVer == clientNVer + 1`** 那一列的 `chVer`（經 `FUN_00407e1e` 查找），`nListNum`/`nListDelNum` 只計算該下一小步的項目數；session 旗標 `+0xb8` 設為 `1` | **單步更新（逐階增量）**：client 每次只能先補到 `nVer + 1` 再重複請求。所以 `nBadVer` 是**「不完整的過渡版本必須逐階更新」標記**，並非封鎖版本旗標。 |
+
+### 串流傳送檔案清單（`0x301c` 更新清單與 `0x3021` 刪除清單）
+
+`0x301a` 回 `nResult = 1`（或 `0` 的已最新分支，內部同樣會設定 `nListNum`）之後，伺服器把清單一筆一筆以封包串流送出（剩最後一筆時 `nEnd = 1`）：
+- **`0x301c` 更新清單**（`FUN_00407450`，資料來自 `fileversion` 陣列）：傳送 `chFileName`、`chFileFolder`、`chFileNameEx`、`chFileFolderEx`、`chRezName`、`chRezFolder`、`chFileSize`（字串）、`nComp`（int）、`nType`（int）與 `nEnd`。直接模式送 `record.nVer > clientNVer` 的列；單步模式（`+0xb8 == 1`）只送 `record.nVer == clientNVer + 1` 的列。
+- **`0x3021` 刪除清單**（`FUN_00408573`，資料來自 `delfileversion` 陣列）：傳送 `chFileName`、`chFileFolder`、`chFileNameEx`、`chFileFolderEx`、`chRezName`、`chRezFolder`，接著把紀錄偏移 `+0x24`（即 `nComp` 欄的值）以鍵名 **`nFolder`**（`0x423864` 的字面 UTF-16 字串 `nFolder`）傳出，再傳 `nType` 與 `nEnd`。**不會**傳 `chFileSize`。
+
+### `FileFtp` 的輪替選擇
+
+`FileFtp` 由 `FUN_00407ea7` 以 round-robin 方式挑選：物件偏移 `+0x3c0` 的計數器在每次回 `0x301a` 時加 `1`，達到 `FileFtp` 總列數時歸 `0`。`FileFtp` 有多筆資料時不同 client 會輪流分到不同 FTP 下載鏡像；2014 備份只有 1 筆時則永遠選中該筆。
+
+## 2014 備份中實際存在的資料表
+
+### FileFtp
+
+Patch 下載伺服器（FTP）端點表。由 `UpgradeSvr.exe` 啟動時載入（`SELECT chFtpAddr, nFtpPort, chFtpUserID, chFtpUserPW FROM fileftp`），並作為下載鏡像池使用：每次回應版本檢查封包（`0x301a`）時，UpgradeSvr 會遞增一個輪替索引（`FUN_00407ea7`：遞增 `+0x3c0`，達到列數時歸 `0`），把該列的位址、port、帳號與密碼傳給 launcher。
+
+- 由於 `chFtpUserID` 與 `chFtpUserPW` 會在 `0x301a` 中以明碼傳給所有 client，這裡設定的 FTP 帳密必須是**無寫入權限的唯讀下載帳號**。備份中的真實密碼不在本文件列出。
+
+- **欄位數:** 5 | **2014 備份中的列數:** 1
+- **Schema 宣告的主鍵:** `idx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `UpgradeSvr.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 列 ID 與主鍵。`UpgradeSvr.exe` 將資料列載入陣列後以輪替（round-robin）方式依序分配給 client。 |
+| `chFtpAddr` | `varchar(32)` | NULL | — | — | FTP 伺服器主機/IP 位址（`varchar(32)`，允許 `NULL`）。在 `0x301a` 中以 `chFtpAddr` 傳給啟動器（launcher）供下載 patch 檔案。 |
+| `nFtpPort` | `int` | NULL | — | — | FTP 伺服器 port（`int`，允許 `NULL`）。一般 FTP 為 `21`（以部署實際值為準；在 `0x301a` 中以整數 `nFtpPort` 傳送）。 |
+| `chFtpUserID` | `varchar(32)` | NULL | — | — | FTP 登入使用者名稱（`varchar(32)`，允許 `NULL`）。在 `0x301a` 中以明碼傳給 client（`chFtpUserID`）。 |
+| `chFtpUserPW` | `varchar(32)` | NULL | — | — | FTP 登入密碼（`varchar(32)`，允許 `NULL`）。會以明碼原樣傳給所有 client（`chFtpUserPW`）——只應使用唯讀的 patch 下載帳號（真實密碼不在此列出）。 |
+
+### FileVerIndex
+
+Client 版本索引／已知版本表。`UpgradeSvr.exe` 啟動時載入（`SELECT chVer, nVer, nBadVer FROM FILEVERINDEX`）；若此查詢失敗，UpgradeSvr 啟動會直接失敗（`FUN_004082d3` 回傳 `0`）。將 client 版本字串（`chVer`，如 `Ver_Chn_1.6.6`）對應到數值 patch 步進編號 `nVer` 與單步模式旗標 `nBadVer`。
+
+- **欄位數:** 4 | **2014 備份中的列數:** 8
+- **Schema 宣告的主鍵:** `idx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `UpgradeSvr.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 列 ID 與主鍵。注意 `UpgradeSvr.exe` 在記憶體中是以 `nVer` 欄位的值來索引版本，**而非**此 `idx` 欄。 |
+| `chVer` | `varchar(32)` | NULL | — | — | 版本標示字串（`varchar(32)`，允許 `NULL`），備份中如 `Ver_Chn_1.3.0` 至 `Ver_Chn_1.6.6`。Client 以 `chVersion` 傳來自己的版本字串，UpgradeSvr 用 `strcmp` 比對 `chVer`。當 client 版本字串等於 `upgradesvr.ini` 的 `[Server] Version`（`Ver_Chn_1.6.7`）時走「已是最新版本」分支（此備份 8 筆中尚未包含 `Ver_Chn_1.6.7`）。 |
+| `nVer` | `int` | NULL | — | — | 數值版本步進編號（`nVer`）。備份中為 `0`–`5`（`Ver_Chn_1.3.0`→`0`、`1.3.1`→`1`、`1.4.1`→`2`、`1.4.3`→`3`、`1.4.4`→`4`、`1.6.5`→`4`、`1.6.6`→`5`——注意 `1.4.4` 與 `1.6.5` 共用 `nVer = 4`）。決定 patch 順序：一般模式套用 `FileVersion.nVer` 大於 client 目前 `nVer` 的項目（單步模式下則是 `clientNVer + 1`）。 |
+| `nBadVer` | `int` | NOT NULL | `0` | — | 逐步 patch 旗標（`nBadVer`，`NOT NULL`，預設 `0`）。備份中 8 筆全為 `0`。<br />`0` = 正常版本：此版本的 client 可**直接** patch 到最新版（送出 `nVer > clientNVer` 的所有 manifest 列）。<br />非 `0`（如 `1`）= 標記為「不良」/不完整的過渡版本：`UpgradeSvr.exe`（`0x301a` 處理函式 `0x406911`）會強制**單步更新**——只送出 `nVer == clientNVer + 1` 的 manifest 列，並要求 client 先更新到下一個 `nVer` 對應的 `chVer`。 |
+
+### FileVersion
+
+增量更新檔案清單（manifest）表。定義每個版本步進（備份中 `nVer` 為 `2`、`3`、`4`、`5`）需要新增或更新的檔案。啟動時由 `UpgradeSvr.exe` 載入記憶體陣列，再依 `nVer` 門檻篩選並以 `0x301c` 封包串流傳給 launcher（`chFileName`、`chFileFolder`、`chFileNameEx`、`chFileFolderEx`、`chRezName`、`chRezFolder`、`chFileSize`、`nComp`、`nType`、`nEnd`）。
+
+- **欄位數:** 11 | **2014 備份中的列數:** 2,786
+- **Schema 宣告的主鍵:** `idx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `UpgradeSvr.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 列 ID 與主鍵。`UpgradeSvr.exe` 啟動時將 `fileversion` 列載入記憶體陣列（篩選用的是 `nVer` 而非 `idx`）。 |
+| `nVer` | `int` | NULL | — | — | 引入此 manifest 項目的 patch 版本步進編號（`nver`，允許 `NULL`）。對應 `FileVerIndex.nVer`（備份觀測值 `2`、`3`、`4`、`5`，共 2,786 筆）。當 client 目前的 `nVer` 小於 `nver` 時會被選入更新清單（`nBadVer` 單步模式下則取 `nver == clientNVer + 1`）。 |
+| `chFileName` | `varchar(64)` | NULL | — | — | patch 伺服器上的來源檔名（`varchar(64)`，允許 `NULL`），例如 `autoexec.cfg`、`CLIENTBUTES.TXT`。`nType = 1` 時為來源檔名；以 `chFileName` 傳送。 |
+| `chFileFolder` | `varchar(255)` | NULL | — | — | patch 伺服器 / FTP 上的來源資料夾路徑（`varchar(255)`，允許 `NULL`），例如 `heatupgrade\` 或 `heatupgrade\Game\Attributes\`。以 `chFileFolder` 傳送。 |
+| `chFileNameEx` | `varchar(64)` | NULL | — | — | 在 client 端的目標檔名（`varchar(64)`，允許 `NULL`）——一般獨立檔案與 `chFileName` 相同（`autoexec.cfg`）；`.rez` 項目（`nType = 1`）則為壓縮檔內的檔名（`CLIENTBUTES.TXT`）。以 `chFileNameEx` 傳送。 |
+| `chFileFolderEx` | `varchar(255)` | NULL | — | — | 在 client 根目錄下的相對目標路徑（`nType = 0`）或 `.rez` 內部路徑（`nType = 1`），`varchar(255)`。備份例子：`autoexec.cfg` 為 `.\`，而 `Attributes.rez` 內項目為 `Attributes\`。以 `chFileFolderEx` 傳送。 |
+| `chRezName` | `varchar(64)` | NULL | — | — | 目標 `.rez` 封裝檔檔名（`varchar(64)`，允許 `NULL`）。所有 `nType = 0` 列皆為字串 `'none'`（10 筆）；所有 `nType = 1` 列皆為實際封裝檔名如 `Attributes.rez`（2,776 筆）。 |
+| `chRezFolder` | `varchar(255)` | NULL | — | — | `.rez` 封裝檔在 client 根目錄下的所在資料夾（`varchar(255)`，允許 `NULL`）。`nType = 0` 列為 `'none'`；`nType = 1` 列例如 `Game\`（封裝檔位於 `Game\Attributes.rez`）。以 `chRezFolder` 傳送。 |
+| `chFileSize` | `varchar(32)` | NULL | — | — | 檔案大小，**以字串儲存的位元組數**（`varchar(32)`，允許 `NULL`），例如 `'5132'`、`'14764'`。在 `0x301c` 中直接以字串鍵 `chFileSize` 傳給 launcher。 |
+| `nComp` | `int` | NULL | — | — | 直接傳給 client 的壓縮/封裝旗標（`0x301c` 中的整數 `nComp`，`int` 允許 `NULL`）。2,780 筆為 `0`；6 筆為 `1`——這 6 筆全是 `.CAB` 壓縮櫃檔案（`nVer = 5` 的 `CLIENTFX.CAB`、`CRES.CAB`、`CSHELL.CAB`、`EDITCTRL.CAB`、`OBJECT.CAB`、`SRES.CAB`）。`UpgradeSvr.exe` 本身不根據 `nComp` 分支，只原樣交給 launcher/patcher 處理解包。 |
+| `nType` | `int` | NULL | — | — | Manifest 項目類型（`nType`，`int`，允許 `NULL`）。以 `nType` 在 `0x301c` 傳送：<br />`0` = 獨立散檔（`chRezName` 為 `'none'`，如 `autoexec.cfg`、`Default.prf`）<br />`1` = 需放進 `.rez` 封裝檔的項目（`chRezName` 指定目標 `.rez`，`chFileFolderEx` 為封裝內路徑）。備份只觀測到 `0`（10 筆）與 `1`（2,776 筆）。 |
+
+### Test
+
+開發測試用表。兩個 `varchar(50)` 測試字串欄與一個非自動遞增 `int` 欄（`chtest` 不在主鍵內）。複合主鍵為 `(idx, chtestname)`。伺服器二進位檔與預存程序均未引用。
+
+- **欄位數:** 3 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** `idx`, `chtestname`
+- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int` | NOT NULL | — | PK | `int`（非自動遞增）測試欄；與 `chtestname` 組成 2 欄複合主鍵。開發測試用表（0 筆，二進位檔未引用）。 |
+| `chtest` | `varchar(50)` | NOT NULL | — | — | 測試字串欄（`varchar(50)`，`NOT NULL`）。測試表欄位，伺服器二進位檔未使用。 |
+| `chtestname` | `varchar(50)` | NOT NULL | — | PK | 測試字串欄（`varchar(50)`，`NOT NULL`）。複合主鍵 `(idx, chtestname)` 之一。 |
+
+## 被二進位引用但不在備份中的表
+
+`delfileversion` 會被 `UpgradeSvr.exe` 查詢（`SELECT nver, chFileName, chFileFolder, chFileNameEx, chFileFolderEx, chRezName, chRezFolder, chFileSize, nComp, nType FROM delfileversion`），但**不存在**於 `db/upgradesvr_2014.bak` 中。欄位名稱來自二進位 `SELECT` 字串；型別（`Type` 欄）依對應的 `FileVersion` 欄位推定。此表缺失時載入不影響啟動（載入失敗只會讓刪除清單變空）。
+
+### delfileversion
+
+**被 `UpgradeSvr.exe` 引用、但不存在於 `db/upgradesvr_2014.bak` 中的刪除檔案清單表**。下方欄位名稱來自 `UpgradeSvr.exe` 的 `SELECT` 字串（`0x423178`）；欄位型別/長度是依 `FileVersion` 推定的（兩句 SQL 的欄位清單完全相同），`UpgradeSvr.exe` 也把它們載入相同的 44 位元組紀錄結構。行為已由 REA 驗證（`FUN_00401de8`、`FUN_00408573`）：**若表不存在，載入失敗只會回傳空清單而不影響啟動**，因此刪除清單相關回應（`0x3021` 封包與 `0x301a` 中的 `nListDelNum`）就只是沒有刪除項目。
+
+- 當 `delfileversion` **存在**時，`0x3021` 封包會傳送 `chFileName`、`chFileFolder`、`chFileNameEx`、`chFileFolderEx`、`chRezName`、`chRezFolder`，接著把 `nComp` 欄位的值用鍵名 **`nFolder`**（二進位鍵名怪癖）傳出，再傳 `nType` 與 `nEnd`（最後一筆為 `1`）。`chFileSize` 雖從 SQL 讀入但不會在 `0x3021` 傳出。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `nVer` | `int (inferred)` | 未知 | — | — | 移除此檔案的版本步進編號（`nver`）。`delfileversion` 與 `fileversion` 使用相同的選取規則（`nVer > clientNVer`，單步模式下 `nVer == clientNVer + 1`，見 `FUN_00407f13`/`FUN_00407f38`）。 |
+| `chFileName` | `varchar(64) (inferred)` | 未知 | — | — | 要從 client 刪除的檔名（`chFileName`，與 `fileversion` 對應的 `varchar(64)`）。在 `0x3021` 刪除清單封包中以 `chFileName` 傳送。 |
+| `chFileFolder` | `varchar(255) (inferred)` | 未知 | — | — | client 上要刪除的檔案所在資料夾（`chFileFolder`，`varchar(255)`）。在 `0x3021` 以 `chFileFolder` 傳送。 |
+| `chFileNameEx` | `varchar(64) (inferred)` | 未知 | — | — | 刪除目標在 client 端或 `.rez` 內的檔名（`chFileNameEx`，`varchar(64)`）——`nType = 1` 時為壓縮檔內的檔名。在 `0x3021` 以 `chFileNameEx` 傳送。 |
+| `chFileFolderEx` | `varchar(255) (inferred)` | 未知 | — | — | 要刪除項目的目標資料夾或 `.rez` 內部路徑（`chFileFolderEx`，`varchar(255)`）。在 `0x3021` 以 `chFileFolderEx` 傳送。 |
+| `chRezName` | `varchar(64) (inferred)` | 未知 | — | — | 要從中移除檔案的 `.rez` 封裝檔名（`chRezName`，`varchar(64)`；散檔為 `'none'`）。在 `0x3021` 以 `chRezName` 傳送。 |
+| `chRezFolder` | `varchar(255) (inferred)` | 未知 | — | — | 目標 `.rez` 封裝檔所在資料夾（`chRezFolder`，`varchar(255)`）。在 `0x3021` 以 `chRezFolder` 傳送。 |
+| `chFileSize` | `varchar(32) (inferred)` | 未知 | — | — | `delfileversion` SQL 查詢有選取 `chFileSize` 並載入紀錄偏移 `+0x20`，**但不會**在 `0x3021` 封包中傳出（`FUN_00408573` 刪除清單不含 `chFileSize`）。 |
+| `nComp` | `int (inferred)` | 未知 | — | — | `delfileversion` 的清單旗標欄（`nComp`，int）。載入記憶體後放在紀錄偏移 `+0x24`，並在 `0x3021` 封包中以鍵名 **`nFolder`**（而非 `nComp`）傳給 client——此為二進位 `FUN_00408573` 中的實際鍵名。 |
+| `nType` | `int (inferred)` | 未知 | — | — | 刪除項目的類型旗標（`nType`，int）。位於紀錄偏移 `+0x28`，在 `0x3021` 刪除清單封包中以 `nType` 傳送（與 `fileversion.nType` 類似，區分散檔與 `.rez` 內容）。 |

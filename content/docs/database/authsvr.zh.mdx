@@ -1,5 +1,218 @@
 ---
-title: authsvr 資料表
-description: 測試
+title: "authsvr 資料表"
+description: "`authsvr` 帳號資料庫：每張表與每個欄位的型別、預設值及可能值說明。"
 ---
-測試 authsvr
+
+<Callout type="warn" title="版本說明">
+
+本節內容以 2004 年外洩的 1.6 伺服器端版本為準（1.6-based 分析）。欄位定義與資料內容來自將 1.6 部署的 SQL Server 2014 備份（`db/*_2014.bak`）還原後匯出的 schema，並以 REA 對照 1.6 伺服器端二進位檔驗證。1.9 從未有公開外洩的伺服器端版本，因此本文件不涵蓋 1.9 的資料庫細節。
+
+</Callout>
+
+`authsvr` 存放帳號密碼憑證、在線登入工作階段與已登出稽核記錄，另外還有一張匯入暫存表與多張韓版舊驗證/計費表。登入驗證由 **`AuthSvr.exe`** 直接對 `authsvr` 執行，而 `LobbySvr.exe` 與 `LMSvr.exe` 也會呼叫操作工作階段表的預存程序（`NewSetLogChar`、`NewSetAuthLogOutChar`、`ResetAuthLog`、`GetIsDuplUser` 等）。
+
+有兩張同名的 `AuthLog` 很容易混淆——`heatsvr` 裡也有一張 `AuthLog`，但欄位不同：
+- **`authsvr.AuthLog`**（10 欄）：以 `idx` 自動遞增、每次登入一列的工作階段日誌，含 `chCharName`、`nLobbySvrID`、`nUniqID`。在線工作階段判定為 `tDisconnect = 0`。由 `AuthSvr.exe` 清理舊工作階段、`NewSetLogChar` 與 inline 登入 insert 寫入。
+- **`authsvr.AuthLogOut`**（10 欄）：封存已關閉工作階段的記錄，由 `NewSetAuthLogOutChar`、`ResetAuthLog` 與 `ResetLobbySvr` 寫入。
+- **`heatsvr.AuthLog`**（7 欄，`chAccount` 主鍵）：每個帳號一列、以 `nstat` 標記在線與否（`1` 在線 / `0` 離線）的狀態表，由 `heatsvr.HEATGAME_LOGIN_CHN`/`LOGOUT_CHN` 維護。詳見 [heatsvr — 商店、大廳與其他](/zh/database/heatsvr-items-lobby) 頁。
+
+## 登入流程與 `AccountMain` 狀態值
+
+`AuthSvr.exe` 同時含有 inline `SELECT chaccountname, chpassword, nnowstat, npaytype FROM accountmain` 字串，以及 `EXEC HeatGame_GET_AUTH`（非 CHN 模式）或 `EXEC HeatGame_GET_AUTH_CHN`（CHN 模式，依 `nAuthType` / 模式旗標選擇）呼叫。會檢查封鎖狀態並回傳多種結果碼的是 CHN 版預存程序：
+
+| 欄位 / 條件 | 值或情況 | 含義 | `HeatGame_GET_AUTH_CHN` 的 `SELECT @ReturnValue` 結果 |
+| --- | --- | --- | --- |
+| 帳號查詢 | 查無此帳號（`chPassword IS NULL`） | `AccountMain` 中不存在該帳號 | `0` |
+| `chPassword` 與輸入密碼比對 | 密碼相符且 `nNowstat` ≠ `1` | 正常啟用帳號驗證通過 | `1` |
+| `chPassword` 與輸入密碼比對 | 密碼不符（帳號存在） | 密碼錯誤 | `2` |
+| `AccountMain.nNowstat` | `1`（且密碼相符） | 帳號遭封鎖/停權 | `100` |
+| `AccountMain.nNowstat` | `0` | 正常啟用帳號（2014 備份 10,447 個帳號中有 `10,445` 個為 `0`） | —（接上方密碼判斷） |
+
+注意：非 CHN 的 `HeatGame_GET_AUTH` 只比對密碼（相符 `1`、不符 `0`），**不會**讀取 `nNowstat`。重複登入則另外透過 `EXEC GetIsDuplUser N'%s'` 阻擋，它統計 `authsvr.AuthLog` 中 `tdisconnect = 0` 的列數（`0` = 未在別處在線、`> 0` = 已有在線工作階段）。
+
+## 核心帳號與工作階段表
+
+### AccountMain
+
+帳號主檔表。每個遊戲帳號一列：登入帳號名稱（`chAccountName` 主鍵）、明碼密碼、帳號/封鎖狀態（`nNowstat`）與付費類型（`nPayType`）。`AuthSvr.exe` 每次登入都會查詢，`ServiceManager.exe` 也可修改（`update accountmain set chpassword=..., nnowstat=..., npaytype=...`）。
+
+- 帳號名稱為 Unicode `nvarchar(12)`（最多 12 字元），密碼為 ANSI `varchar(12)`。`nNowstat` **沒有**欄位預設值且 schema 允許 `NULL`。
+
+- **欄位數:** 6 | **2014 備份中的列數:** 10,447
+- **Schema 宣告的主鍵:** `chAccountName`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `AuthSvr.exe`, `ServiceManager.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）；會讀寫此表的預存程序：`HeatGame_GET_AUTH`, `HeatGame_GET_AUTH_CHN`, `T3_Test`；含有其中部分程序 `EXEC` 字串的二進位檔：`AuthSvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `chAccountName` | `nvarchar(12)` | NOT NULL | — | PK | 帳號 ID（登入名稱）。主鍵；`nvarchar(12)`（最多 12 個 Unicode 字元）。以 `WHERE chaccountname = N'%s'` 查詢。 |
+| `chPassword` | `varchar(12)` | NULL | — | — | 明碼密碼（`varchar(12)`）。在 `HeatGame_GET_AUTH` 與 `HeatGame_GET_AUTH_CHN` 中直接比對——未加密儲存與傳輸（本文檔不列出真實值）。 |
+| `nNowstat` | `int` | NULL | — | — | 帳號狀態：<br />`0` = 正常（備份 `10,445` 筆）<br />`1` = 封鎖（備份 `2` 筆；`HeatGame_GET_AUTH_CHN` 在 `nNowstat = 1` 時回傳驗證碼 `100`）<br />其他整數：schema 未設 CHECK，但備份只出現 `0` 與 `1`。 |
+| `nPayType` | `int` | NULL | — | — | 付費/計費類型（`int`，允許 `NULL`）。備份中全部 10,447 個帳號皆為 `0`。可由 `ServiceManager.exe` 修改，`AuthSvr.exe` 登入查詢會讀取。 |
+| `tCreateTime` | `smalldatetime` | NULL | — | — | 帳號建立時間（`smalldatetime`）。所有資料列皆有值（備份觀測範圍 `2004-09-22` 至 `2006-04-11`）。Schema 允許 `NULL`（無預設值）。 |
+| `nemail` | `nvarchar(50)` | NULL | — | — | 帳號電子郵件（`nvarchar(50)`）。選填（備份中 1 筆為 `NULL`）。未被 1.6 登入或 `ServiceManager` SQL 字串選取。 |
+
+### AuthLog
+
+作用中登入工作階段 / 登入稽核表（`authsvr` 資料庫）。每次登入一列（`idx` 自動遞增序號，**未設主鍵限制**，只有非叢集索引 `IX_AuthLog`）。仍在線的工作階段以 `tDisconnect = 0`（`1900-01-01`）識別。寫入來源包括 `AuthSvr.exe` inline update（關閉舊工作階段）、與此結構相符的工作階段 insert/update SQL 字串，以及 `NewSetLogChar`、`SetAccountChar`、`NewLogOutUser` 等預存程序。
+
+- **同名表警告**：`heatsvr` 裡也有一張叫 `AuthLog` 的表，但**結構完全不同**（`chAccount` 主鍵、含 `nstat`，且沒有 `idx`/`chCharName`/`nLobbySvrID`）。含 `chcharname` 與 `nlobbysvrid` 的 SQL 欄位清單對應的是 **`authsvr.AuthLog`** 而非 `heatsvr.AuthLog`。Inline SQL 都寫未帶資料庫前綴的 `authlog`，實際打到哪張表取決於執行該 SQL 的 ODBC 連線預設資料庫。
+
+- **欄位數:** 10 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** 未宣告主鍵
+- **非主鍵索引（非唯一）:** `IX_AuthLog` (`idx`, `chAccount`, `tDisconnect`, `chCharName`)
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `AuthSvr.exe`, `LMSvr.exe`, `LobbySvr.exe`, `ServiceManager.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）；會讀寫此表的預存程序：`GetIsDuplUser`, `GetLastIdx`, `GetLastTimeChar`, `HEATGAME_LOGIN_CHN`, `HEATGAME_LOGOUT_CHN`, `LogOutAccount`, `NewLogOutUser`, `NewSetLogChar`, `ResetAuthLog`, `ResetLobbySvr`, `ResetnUniqID`, `SetAccountChar`；含有其中部分程序 `EXEC` 字串的二進位檔：`AuthSvr.exe`, `LMSvr.exe`, `LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | — | `int IDENTITY(1,1)` 列序號（單獨非 PK；非叢集索引 `IX_AuthLog(idx, chAccount, tDisconnect, chCharName)`）。以 `ORDER BY idx DESC` 排序取最新工作階段（`GetLastIdx`）。 |
+| `nUniqID` | `int` | NOT NULL | — | — | 工作階段唯一 ID（`nUniqID`）。預設 `-1`；由 `NewSetLogChar`（`@nUniqID`）寫入。`ResetnUniqID` 會依 `idx` 重編；`ResetAuthLog`/`ResetLobbySvr` 用它避免重複封存到 `AuthLogOut`。 |
+| `chAccount` | `nvarchar(50)` | NOT NULL | `'noname'` | — | 帳號名稱（`nvarchar(50)`，預設 `'noname'`）。以 `chaccount = ... AND tdisconnect = 0` 配對在線列（`GetIsDuplUser` 回傳筆數：`0` = 未在他處登入、`> 0` = 已在線）。 |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | 綁定到工作階段的角色名稱（`nvarchar(50)`）。LobbySvr 初始 inline INSERT 寫入空字串 `N''`；玩家選擇角色後由 `SetAccountChar` 或 inline update 填入。 |
+| `chConnectIP` | `varchar(32)` | NULL | — | — | Client IP 位址字串（`varchar(32)`），例如 IPv4 位址。由登入預存程序或 inline SQL 寫入。 |
+| `tConnect` | `datetime` | NOT NULL | `0` | — | 登入時間（`datetime`，預設 `0` 即 `1900-01-01`）。登入時設為 `GETDATE()`（`NewSetLogChar`、LobbySvr inline insert）。若為預設 `0` 則代表未設時間的 epoch 佔位值。 |
+| `tDisconnect` | `datetime` | NOT NULL | `0` | — | 登出時間（`datetime`，預設 `0` 即 `1900-01-01`）。**`0`（`1900-01-01 00:00:00`）= 仍在線/工作階段開啟中**；登出或 `ResetAuthLog` 清理時設為 `GETDATE()`。包含於 `IX_AuthLog` 索引。 |
+| `nPayType` | `int` | NULL | — | — | 登入時付費類型（`npaytype`）。允許 `NULL`；`NewSetLogChar` 與 LobbySvr inline insert 寫入 `'0'`。 |
+| `nPayid` | `int` | NULL | — | — | 付費交易 ID（`nPayid`）。允許 `NULL` 的舊版計費欄位；`NewSetLogChar` 不會寫入（保持 `NULL`）。 |
+| `nLobbySvrID` | `int` | NOT NULL | `-1` | — | 分配的 Lobby 伺服器 ID。預設 `-1`（初始登入列建立時尚未分配）；玩家進入大廳後更新為實際數值 ID（如 `'0'`）。 |
+
+### AuthLogOut
+
+已登出／封存的登入工作階段稽核表。由 `NewSetAuthLogOutChar`（登出時寫入）、`ResetAuthLog`（啟動清理複製）與 `ResetLobbySvr`（依大廳啟動清理）透過 `EXEC` 寫入——這些預存程序由 `LobbySvr.exe` 和/或 `LMSvr.exe` 呼叫。二進位檔中**沒有**直接操作此表的 inline SQL（只透過預存程序）。
+
+- 複合主鍵橫跨 5 個欄位 `(idx, nUniqID, chAccount, tDisconnect, nLobbySvrID)`（SMO DDL 為 `PRIMARY KEY CLUSTERED`）。
+
+- **欄位數:** 10 | **2014 備份中的列數:** 191
+- **Schema 宣告的主鍵:** `idx`, `nUniqID`, `chAccount`, `tDisconnect`, `nLobbySvrID`
+- **非主鍵索引（非唯一）:** `IX_AuthLogOut` (`idx`, `chAccount`, `tDisconnect`, `chCharName`)
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`NewSetAuthLogOutChar`, `ResetAuthLog`, `ResetLobbySvr`；含有其中部分程序 `EXEC` 字串的二進位檔：`LMSvr.exe`, `LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 自動遞增 ID。包含在 5 欄寬複合主鍵（`idx, nUniqID, chAccount, tDisconnect, nLobbySvrID`）與 `IX_AuthLogOut` 索引中。 |
+| `nUniqID` | `int` | NOT NULL | `-1` | PK | 封存的唯一 ID（`nUniqID`，預設 `-1`，複合主鍵之一）。 |
+| `chAccount` | `nvarchar(50)` | NOT NULL | `'noname'` | PK | 封存的帳號名稱（`chAccount`，`nvarchar(50)`，預設 `'noname'`，複合主鍵之一）。由 `NewSetAuthLogOutChar` 寫入或由 `ResetAuthLog`/`ResetLobbySvr` 複製。 |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | 封存的角色名稱（`chCharName`，`nvarchar(50)`，允許 `NULL`）。關閉時的角色名（若尚未選角色就關閉則可能為 `N''`）。 |
+| `chConnectIP` | `varchar(32)` | NULL | — | — | 封存的 client IP（`chConnectIP`，`varchar(32)`，允許 `NULL`）。`ResetLobbySvr` 的 INSERT 會讓此欄為 `NULL`（另外兩個預存程序有提供值）。 |
+| `tConnect` | `smalldatetime` | NOT NULL | `0` | — | 連線時間（`tConnect`，`smalldatetime`，預設 `0`；不屬於主鍵）。備份中 191 筆全部為 `0`（`1900-01-01 00:00:00`），因為 `NewSetAuthLogOutChar` 與 `ResetAuthLog` 都未把真實登入時間寫入此欄。 |
+| `tDisconnect` | `smalldatetime` | NOT NULL | `0` | PK | 關閉/封存時間（`tDisconnect`，`smalldatetime`，預設 `0`，複合主鍵之一）。備份中 191 筆全部是實際 `GETDATE()` 關閉時間。 |
+| `nPayType` | `int` | NULL | — | — | 封存的付費類型（`nPayType`，`int`，允許 `NULL`）。備份中 191 筆全為 `NULL`。 |
+| `nPayid` | `int` | NULL | — | — | 封存的付費交易 ID（`nPayid`，`int`，允許 `NULL`）。備份中 191 筆全為 `NULL`。 |
+| `nLobbySvrID` | `int` | NOT NULL | `-1` | PK | 關閉時的 Lobby 伺服器 ID（`nLobbySvrID`，`int`，預設 `-1`，複合主鍵之一）。 |
+
+## 暫存匯入與韓版舊制資料表
+
+### Temp
+
+帳號匯入暫存表。欄位與 `AccountMain` 對應（但 `chAccountName` 放寬到 `nvarchar(50)`、`chPassword` 為 `varchar(24)`）。只由 `T3_Test` 的 cursor 讀取用來把新帳號複製進 `AccountMain`；二進位檔沒有對它的 inline SQL，也沒有 `EXEC T3_Test` 字串（由營運人員手動下 SQL 執行）。
+
+- **欄位數:** 5 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** 未宣告主鍵
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`T3_Test`
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `chAccountName` | `nvarchar(50)` | NOT NULL | — | — | 暫存帳號名稱（`nvarchar(50)`，`NOT NULL`）。由 `T3_Test` cursor 讀取，在 `AccountMain` 無同名帳號時插入其 `chAccountName`。 |
+| `chPassword` | `varchar(24)` | NULL | — | — | 暫存密碼（`varchar(24)`）。由 `T3_Test` 複製到 `AccountMain.chPassword`（`varchar(12)`，超過 12 字元會被截斷）。 |
+| `nNowstat` | `int` | NULL | — | — | 暫存帳號狀態（`int`）。存在於 schema，但 `T3_Test` **不會**複製到 `AccountMain`。 |
+| `nPayType` | `int` | NULL | — | — | 暫存付費類型（`int`）。存在於 schema，但 `T3_Test` **不會**複製到 `AccountMain`。 |
+| `tCreateTime` | `smalldatetime` | NULL | — | — | 暫存建立時間（`smalldatetime`）。由 `T3_Test` 複製到 `AccountMain.tCreateTime`。 |
+
+### Game_Temp
+
+舊版遊戲登入暫存表。含登入帳號與密碼欄（`LoginID` `nvarchar(255)`、`Password` `nvarchar(255)`）。**未被**任何 1.6 伺服器二進位 SQL 字串或預存程序引用——屬早期韓版或外部匯入工具留下的表格。
+
+- **欄位數:** 3 | **2014 備份中的列數:** 4,000
+- **Schema 宣告的主鍵:** 未宣告主鍵
+- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `ID` | `float` | NULL | — | — | 浮點數列編號/序號（`float`）。觀測值 `4001.0`–`8000.0`（4,000 筆）。非整數主鍵。 |
+| `LoginID` | `nvarchar(255)` | NULL | — | — | 登入 ID 字串（`nvarchar(255)`）。舊版/暫存登入資料表欄位（4,000 筆有值；未被 1.6 伺服器 SQL 字串引用）。 |
+| `Password` | `nvarchar(255)` | NULL | — | — | 密碼字串（`nvarchar(255)`）。舊版/暫存登入資料表欄位（不列出真實值；未被 1.6 伺服器 SQL 字串使用）。 |
+
+### Login
+
+韓版舊帳號驗證表。欄位屬韓式網頁/遊戲驗證表結構（`AID`、`ID`、`passwd`、`grade`、`isConfirmed`、`regDate`），無主鍵。1.6 中文版伺服器二進位檔**不使用**（`AuthSvr.exe` 改用 `AccountMain` 與預存程序）。
+
+- **欄位數:** 7 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** 未宣告主鍵
+- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `AID` | `int` | NOT NULL | — | — | 數值帳號 ID（`int`，`NOT NULL`）。韓版舊 `Login` 表的數值帳號鍵（備份 0 筆、無主鍵、1.6 中文版二進位檔未使用）。 |
+| `ID` | `varchar(64)` | NOT NULL | — | — | 登入 ID 字串（`varchar(64)`，`NOT NULL`）。舊版 `Login` 表的帳號名稱（與 `float` 型別的 `Game_Temp.ID` 不同）。 |
+| `passwd` | `varchar(64)` | NOT NULL | — | — | 密碼字串（`varchar(64)`，`NOT NULL`）。舊版 `Login` 表密碼（備份為空表，1.6 中文版二進位檔未使用）。 |
+| `LastConnecTime` | `varchar(24)` | NULL | — | — | 以文字儲存的最後連線時間（`varchar(24)`，允許 `NULL`）。舊版字串格式時間（備份為空表）。 |
+| `grade` | `tinyint` | NOT NULL | — | — | 帳號等級代碼（`tinyint`，`NOT NULL`，範圍 `0`–`255`）。韓版舊帳號等級欄位；1.6 中文版二進位檔無程式碼讀取（空表）。 |
+| `isConfirmed` | `tinyint` | NOT NULL | — | — | 確認/啟用旗標（`tinyint`，`NOT NULL`）。慣例上為 `0`/`1`，但此表為空且 1.6 中文版二進位檔未使用，故具體對應未經程式碼驗證。 |
+| `regDate` | `datetime` | NULL | — | — | 註冊時間（`datetime`，允許 `NULL`）。舊版 `Login` 表的註冊日期（備份為空表）。 |
+
+### OGB_TB_LOGIN_LOG
+
+韓版舊 OGB 計費/閘道登入日誌表（無主鍵）。在 `authsvr` 與 `heatsvr` 中有相同的結構。未被任何 1.6 中文版伺服器 SQL 字串或遊戲預存程序引用。
+
+- **欄位數:** 5 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** 未宣告主鍵
+- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | 記錄序號（`decimal(18,0)`，`NOT NULL`）。韓版舊 OGB 登入日誌表中的數值序號（未設主鍵；備份中 0 筆）。 |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | 使用者/帳號 ID 字串（`varchar(64)`，`NOT NULL`）。由韓版 OGB 計費/驗證閘道記錄的帳號 ID（與 `AccountMain` 的 Unicode 欄位不同；此表為空且未被 1.6 中文版二進位檔使用）。 |
+| `time` | `datetime` | NOT NULL | — | — | 事件時間戳記（`datetime`，`NOT NULL`）。舊版 OGB 日誌表中的登入/登出事件時間（備份為空表）。 |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP 字串（`varchar(20)`，`NOT NULL`）。OGB 登入/登出記錄中的使用者 IP（備份為空表）。 |
+| `status` | `int` | NULL | — | — | OGB 計費/驗證狀態代碼（`int`，允許 `NULL`）。附加在 OGB 閘道事件上的狀態/結果代碼（無 CHECK 限制；備份為空表，且未被 1.6 中文版伺服器 SQL 字串讀寫）。 |
+
+### OGB_TB_LOGIN_LOGOUT_LOG
+
+韓版舊 OGB 登入與登出合併日誌表（無主鍵）。與 `OGB_TB_LOGIN_LOG` 相同的 OGB 結構；1.6 中文版二進位檔未使用。
+
+- **欄位數:** 5 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** 未宣告主鍵
+- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | 記錄序號（`decimal(18,0)`，`NOT NULL`）。韓版舊 OGB 登入日誌表中的數值序號（未設主鍵；備份中 0 筆）。 |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | 使用者/帳號 ID 字串（`varchar(64)`，`NOT NULL`）。由韓版 OGB 計費/驗證閘道記錄的帳號 ID（與 `AccountMain` 的 Unicode 欄位不同；此表為空且未被 1.6 中文版二進位檔使用）。 |
+| `time` | `datetime` | NOT NULL | — | — | 事件時間戳記（`datetime`，`NOT NULL`）。舊版 OGB 日誌表中的登入/登出事件時間（備份為空表）。 |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP 字串（`varchar(20)`，`NOT NULL`）。OGB 登入/登出記錄中的使用者 IP（備份為空表）。 |
+| `status` | `int` | NULL | — | — | OGB 計費/驗證狀態代碼（`int`，允許 `NULL`）。附加在 OGB 閘道事件上的狀態/結果代碼（無 CHECK 限制；備份為空表，且未被 1.6 中文版伺服器 SQL 字串讀寫）。 |
+
+### OGB_TB_LOGOUT_LOG
+
+韓版舊 OGB 單獨登出日誌表（無主鍵）。與 `OGB_TB_LOGIN_LOG` 相同的 OGB 結構；1.6 中文版二進位檔未使用。
+
+- **欄位數:** 5 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** 未宣告主鍵
+- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | 記錄序號（`decimal(18,0)`，`NOT NULL`）。韓版舊 OGB 登入日誌表中的數值序號（未設主鍵；備份中 0 筆）。 |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | 使用者/帳號 ID 字串（`varchar(64)`，`NOT NULL`）。由韓版 OGB 計費/驗證閘道記錄的帳號 ID（與 `AccountMain` 的 Unicode 欄位不同；此表為空且未被 1.6 中文版二進位檔使用）。 |
+| `time` | `datetime` | NOT NULL | — | — | 事件時間戳記（`datetime`，`NOT NULL`）。舊版 OGB 日誌表中的登入/登出事件時間（備份為空表）。 |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP 字串（`varchar(20)`，`NOT NULL`）。OGB 登入/登出記錄中的使用者 IP（備份為空表）。 |
+| `status` | `int` | NULL | — | — | OGB 計費/驗證狀態代碼（`int`，允許 `NULL`）。附加在 OGB 閘道事件上的狀態/結果代碼（無 CHECK 限制；備份為空表，且未被 1.6 中文版伺服器 SQL 字串讀寫）。 |
+
+## 被預存程序引用但不在備份中的表
+
+下表不存在於 `db/authsvr_2014.bak` 中。欄位型別標註為依 SQL 字面用法推定（inferred）；因無表結構中繼資料，可否為 NULL（`unknown` / `未知`）、`Default`（`—`）與 `Key`（`—`）均屬未知。
+
+### em_tran
+
+**被 `authsvr.CallDacom` 預存程序引用、但不存在於 `db/authsvr_2014.bak` 中**的韓式 EMS/SMS 簡訊閘道發送佇列表。下方欄位與寫入值直接取自 `CallDacom` 的 `INSERT INTO AuthSvr.em_tran(tran_phone, tran_callback, tran_status, tran_date, tran_msg)` 語句（型別依字面常數型態推定；因表缺失無法驗證實際宣告型別）。
+
+- `CallDacom` 實際上是發簡訊通知管理員「伺服器發生異常」的告警，而非計費扣點；在未另外建立 `AuthSvr.em_tran`（或未由簡訊閘道資料庫提供同名表）的情況下，直接對未修改的 2014 備份呼叫它會在第一句 INSERT 因找不到表而失敗。
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `tran_phone` | `varchar/nvarchar (inferred)` | 未知 | — | — | 收件者手機號碼字串。`CallDacom` 中寫死了 11 組韓國手機號碼插入。`AuthSvr.em_tran` 表不存在於 2014 `authsvr` 備份中。 |
+| `tran_callback` | `varchar/nvarchar (inferred)` | 未知 | — | — | 回撥/聯絡電話號碼字串（`CallDacom` 全部寫入 `'02-575-2883'`——發報單位辦公室電話）。 |
+| `tran_status` | `char/varchar (inferred)` | 未知 | — | — | SMS 發送狀態代碼字串（`CallDacom` 插入 `'1'`——在韓式 EMS/SMS 簡訊閘道 `em_tran` 佇列表中通常代表待發送狀態）。 |
+| `tran_date` | `datetime (inferred)` | 未知 | — | — | 佇列建立時間（`CallDacom` 插入 `getdate()`——警報簡訊請求進佇列的時間）。 |
+| `tran_msg` | `varchar/nvarchar (inferred)` | 未知 | — | — | SMS 簡訊內容文字。`CallDacom` 插入 `서버에 이상이 있습니다` (韓文，意為「伺服器發生異常」)。 |
+
+全部 17 個 `authsvr` 遊戲預存程序的說明請見 [預存程序](/zh/database/stored-procedures) 頁。

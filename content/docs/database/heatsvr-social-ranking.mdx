@@ -1,0 +1,304 @@
+---
+title: "heatsvr — Clan, Friends & Ranking"
+description: "`heatsvr` CharFriend, ClanMain, ClanJoinWaitCharList, ChannelBase and ranking tables."
+---
+
+<Callout type="warn" title="Version note">
+
+This section is based on the 1.6 server side leaked in 2004 (1.6-based analysis). Column definitions and row data come from restoring the SQL Server 2014 backups in `db/*_2014.bak` of a 1.6 deployment and scripting them out, cross-checked against the 1.6 server binaries via REA. 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
+
+</Callout>
+
+This page documents `heatsvr`'s social, clan, channel and ranking tables (8 tables). Key conventions:
+- **Clan membership lives on `CharMain`:** a character's clan link and role are stored in `CharMain.nClanID` + `nClanStat` (`0` member/clanless, `1` master, `2` applicant). `ClanMain` holds clan-level attributes; `ClanJoinWaitCharList` holds the applicant queue (paginated 7 rows at a time by LobbySvr).
+- **Rankings are snapshot tables rebuilt from `CharMain`:** `CharRankDay` runs `TRUNCATE` + `INSERT` into `CharRank` (all `CharMain` rows), `CharRankExp` and `CharRankKill` (only `nStat = 0 AND nExp <> 0`), with `ORDER BY` keys `nexp desc, nKillNum desc, ndeadnum asc` for EXP and `nKillNum desc, nexp desc, ndeadnum asc` for kills. `DayCharRankExpKill` then fills `nRank` (`1`..`10,000` `idx` loop) on `CharRankExp`/`CharRankKill`. LobbySvr reads top-`N` lists with its own inline `SELECT TOP %d ... ORDER BY ...` strings and per-character positions via `GetRankOfCharRank`.
+- These procs are not `EXEC`ed by name in shipped binaries, so ranking rebuilds are driven by external scheduling or operator SQL sessions.
+
+## Friends & Clans
+
+### CharFriend
+
+Directed friend-list relationships. Each mutual friendship is stored as **two rows** (`A` owner with `chFriend = B`, and `B` owner with `chFriend = A`) inserted on mutual accept with `nStat = 1`. Queries fetch up to `TOP 20` entries (`SELECT top 20 chcharname, chfriend, nstat FROM charfriend where chcharname = N'%s'`).
+
+- **Columns:** 7 | **Rows in 2014 backup:** 3,310
+- **Declared primary key:** `nIdx`
+- **Non-PK indexes (non-unique):** `IX_CharFriend` (`chCharName`)
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `CharNameChangeSP`, `GetNumOfFriend`, `UpdateCharMainStat`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` primary key. Surrogate row ID for one directed friend entry. |
+| `nCharID` | `int` | NULL | `-1` | — | Owner character's numeric ID (`nCharID`, default `-1` in schema). ID of `chCharName` (the list owner). |
+| `chCharName` | `nvarchar(50)` | NOT NULL | `N'noname'` | — | List owner's character name (`chCharName`, `nvarchar(50)`, default `N'noname'`). Friend list queries filter `WHERE chcharname = N'%s'` on this column (top 20 friends per `SELECT`). Indexed by `IX_CharFriend(chCharName)`. |
+| `nChFriendID` | `int` | NULL | `-1` | — | Friend's numeric character ID (`nChFriendID`, default `-1` in schema). ID of `chFriend` (the friend). |
+| `chFriend` | `nvarchar(50)` | NULL | `N'noname'` | — | Friend's character name (`chFriend`, `nvarchar(50)`, default `N'noname'`). Also spelled `chfrienename` in one buggy binary `SELECT TOP 1` string (column `chfrienename` does **not** exist in the restored table — that specific query errors if run). |
+| `nStat` | `int` | NULL | `0` | — | Friend relation state (`nStat`, default `0` in schema). **`1` = accepted/active friend** (`1` on all 3,310 rows in backup). On mutual friend accept (`nResult = 1` in reply handler `FUN_0042bda5`), LobbySvr inserts **two directed rows** (A→B and B→A) with `nStat = 1` and removes them with `delete from charfriend where chcharname = ... and chfriend = ...` on friend removal (`UpdateCharMainStat` also deletes both directions on character deletion). `update charfriend set nstat` wrapper exists in binary (`0x403ead`) but has no callers in 1.6. |
+| `nResv` | `int` | NULL | — | — | Reserved integer column (`nResv`, nullable, no default). `NULL` on all 3,310 rows in backup; not written by friend insert SQL. |
+
+### ClanMain
+
+Clan master table. Stores clan ID (`nClanID` identity, functional unique key), name, master name & char ID, creation time, type/state, capacity parameter `nSum`, rank (`nRank`), join level limit (`nLimitLevel`), clan points (`nClanPoint`, `nGridPoint`), intro/message `ntext` fields, nation (`nNation`) and master EXP snapshot. Read by `LobbySvr.exe` for top-3000 leaderboard (`ORDER BY nClanPoint desc`) and by `nClanID`; written via `MakeClanMain`/`UpdateClanMain` and daily procs `ClanDayReset`/`RollbackClan`.
+
+- **Columns:** 16 | **Rows in 2014 backup:** 32
+- **Declared primary key:** `nClanID`, `chClanName`, `chMasterName`, `nMasterCharID`, `tCreate`, `nType`, `nStat`, `nSum`, `nRank`, `nLimitLevel`, `nClanPoint`, `nGridPoint`, `nNation`
+- **Non-PK indexes (non-unique):** `IX_ClanMain` (`chMasterName`)
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `ClanDayReset`, `GetLastClanIdx`, `MakeClanMain`, `RollbackClan`, `SetClanJoinWaitCharList`, `UpdateClanMain`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nClanID` | `int IDENTITY(1,1)` | NOT NULL | — | PK | Clan ID (`nClanID`, `int IDENTITY(1,1)`). Auto-increment clan identifier and leader key of `ClanMain` (part of wide 13-column composite PK in schema, but functionally the unique clan ID referenced by `CharMain.nClanID` and `ClanJoinWaitCharList.nClanID`). `GetLastClanIdx` returns latest `nClanID` (or `1` if table empty). |
+| `chClanName` | `nvarchar(50)` | NOT NULL | `N'none'` | PK | Clan name (`chClanName`, `nvarchar(50)`, default `N'none'`). Passed as `@chCharName` to `MakeClanMain` (proc parameter name is misleading — first arg is clan name). |
+| `chMasterName` | `nvarchar(50)` | NOT NULL | `N'none'` | PK | Clan master's character name (`chMasterName`, `nvarchar(50)`, default `N'none'`). Passed as `@chMaName` to `MakeClanMain` — proc checks `WHERE chMasterName = @chMaName` and returns `-1` (NULL→-1) if that character already leads a clan. Indexed by `IX_ClanMain(chMasterName)`. |
+| `nMasterCharID` | `int` | NOT NULL | `-1` | PK | Clan master's numeric character ID (`nMasterCharID`, default `-1`). Used by `RollbackClan` to restore master's `CharMain.nClanID` and `nClanStat = 1` membership. |
+| `tCreate` | `smalldatetime` | NOT NULL | `0` | PK | Clan creation timestamp (`tCreate`, `smalldatetime`, default `0`). Set to `GETDATE()` inside `MakeClanMain` at creation. |
+| `nType` | `int` | NOT NULL | `0` | PK | Clan type code (`nType`, default `0`). `0` on all 32 clans in backup (standard clan type). Updated only at creation (`MakeClanMain` doesn't pass it so default `0` applies — schema default `0`). |
+| `nStat` | `int` | NOT NULL | `0` | PK | Clan state/status code (`nStat`, default `0`). `0` on all 32 clans in backup (active/normal clan state). Distinct from character `nClanStat`. |
+| `nSum` | `int` | NOT NULL | `0` | PK | Clan capacity / creation parameter (`nSum`, default `0` in schema, passed as `@nSum` to `MakeClanMain`). **Not a live member counter**: constant `5` on all 32 rows in backup while actual member counts in `CharMain` (`nClanStat IN (0,1)`) range from `1` to `153` (avg `26`). Member count for UI is computed from `CharMain`/`ClanJoinWaitCharList` queries. |
+| `nRank` | `int` | NOT NULL | `0` | PK | Clan leaderboard rank position (`nRank`, default `0`). Recomputed by `ClanDayReset` as `1 + count(clans with higher nClanPoint)` (`0` or `1` observed in backup since `nClanPoint` is `0` for almost all clans — 1 row has `0`, 31 rows have `1`). |
+| `nLimitLevel` | `int` | NOT NULL | `0` | PK | Minimum rank/level requirement to join clan (`nLimitLevel`, default `0`). Set at creation by `@nLimitLvl` in `MakeClanMain` and updated by `UpdateClanMain` (`@nLimitLvl`). Observed small integers `1`–`9` (values `1` (20 clans), `5` (7 clans), `2`, `4`, `6`, `9`) — rank tier gate for applicants. |
+| `nClanPoint` | `int` | NOT NULL | `0` | PK | Clan points used for leaderboard ordering (`nClanPoint`, default `0`). `ClanMain` leaderboard query is `SELECT top 3000 ... order by nClanPoint desc`, and `ClanDayReset` ranks by it. Updated by `UpdateClanMain` (`@nClanPoint`). `0` on all 32 rows in backup. |
+| `nGridPoint` | `int` | NOT NULL | `0` | PK | Secondary clan points (`nGridPoint`, default `0`) — 'grid' points updated via `UpdateClanMain` (`@nGridPoint`). `0` on all 32 rows in backup. |
+| `chIntro` | `ntext` | NOT NULL | `N'none'` | — | Clan introduction text (`chIntro`, `ntext`, default `N'none'`). `MakeClanMain` omits it so it defaults to `'none'` (`'none'` on all 32 rows in backup). |
+| `chMsg` | `ntext` | NOT NULL | `N'none'` | — | Clan notice / bulletin message (`chMsg`, `ntext`, default `N'none'`). `'none'` on all 32 rows in backup. |
+| `nNation` | `int` | NOT NULL | `0` | PK | Clan nation faction (`nNation`, default `0` in schema). Passed as `@nNation` to `MakeClanMain`: `1` = Kronoc (`18` clans), `2` = Cinor (`14` clans). Determines clan nation eligibility. |
+| `nMasterExp` | `int` | NOT NULL | `2748498` | — | Clan master's EXP snapshot (`nMasterExp`, default `2748498` in schema!). On creation `MakeClanMain` sets it to `@nMasterExp`; daily `ClanDayReset` updates it from `CharRank.nExp` of the clan's `nClanStat = 1` character (fallback `100000` if none found). Note schema default `2748498` is an arbitrary legacy literal. |
+
+### ClanJoinWaitCharList
+
+Queue of characters waiting for clan join approval. Linked to `CharMain.nClanStat = 2` on the applicant. Managed by `SetClanJoinWaitCharList`, `DelClanJoinWaitCharList`, `GetNumOfClanWaitJoin` and `RollbackClan` plus `LobbySvr` paged `SELECT TOP 7 ... ORDER BY idx` queries (7 entries per page).
+
+- **Columns:** 5 | **Rows in 2014 backup:** 90
+- **Declared primary key:** `idx`, `nClanID`, `nCharID`, `chCharName`
+- **Non-PK indexes (non-unique):** `IX_ClanJoinWaitCharList` (`nClanID`)
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `DelClanJoinWaitCharList`, `GetNumOfClanWaitJoin`, `RollbackClan`, `SetClanJoinWaitCharList`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` auto-increment index and part of composite PK `(idx, nClanID, nCharID, chCharName)`. Ordered by `idx` (FIFO queue: LobbySvr pages with `ORDER BY idx` and `TOP 7` / offset `TOP %d`). |
+| `nClanID` | `int` | NOT NULL | `-1` | PK | Target clan ID that the character applied to join (`ClanMain.nClanID`). Non-PK index `IX_ClanJoinWaitCharList(nClanID)` supports fast lookup per clan. |
+| `nCharID` | `int` | NOT NULL | `-1` | PK | Applicant's numeric character ID (`CharMain.nCharID`). LobbySvr excludes master/duplicates using `nCharID` in its paged SELECT. |
+| `chCharName` | `nvarchar(50)` | NOT NULL | `'none'` | PK | Applicant's character name (`ClanMain` master approval UI displays it). Note `DelClanJoinWaitCharList` proc parameter is named `@nCharID nvarchar(50)` but actually matches `WHERE chcharname = @nCharID` (deletes by character name string despite param name). |
+| `chIntro` | `ntext` | NOT NULL | `N'none'` | — | Applicant's self-introduction message shown to clan master (`ntext`, `NOT NULL`, default `N'none'`). Column exists in schema, but `SetClanJoinWaitCharList` proc omits it on INSERT so default `'none'` is stored unless inserted via SQL directly. |
+
+## Channels
+
+### ChannelBase
+
+Lobby channel catalogue. Defines the battle-lobby channel list advertised to clients (`SELECT top 20 chChannelName, nType, nKind, nLvl, nResv FROM channelBase order by idx`). `idx` is channel ID; `nLvl` encodes minimum rank tier (`0` unrestricted/trainee, `1`–`7` from Private up to General tier); `nType = 0` open channel vs `1` rank-gated channel group.
+
+- **Columns:** 6 | **Rows in 2014 backup:** 20
+- **Declared primary key:** `idx`, `chChannelName`, `nType`, `nKind`, `nLvl`, `nResv`
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` channel ID (`idx`, part of wide 6-column composite PK `(idx, chChannelName, nType, nKind, nLvl, nResv)`). Channel index referenced in protocol as channel ID (`nChID` = `channelBase.idx` in lobby messages). Ordered by `idx` in `SELECT top 20 ... order by idx`. |
+| `chChannelName` | `nvarchar(50)` | NOT NULL | `N'noname'` | PK | Channel display name (`nvarchar(50)`, default `N'noname'`). Values in backup are literal tab-wrapped strings like `'\t無限頻道\t'` (stored with leading/trailing `\t` characters). |
+| `nType` | `int` | NOT NULL | `0` | PK | Channel category type (`nType`, default `0`). Observed in 20 rows:<br />`0` = open/unrestricted lobby channel (`idx` 1–3: `無限頻道` free channel, `中高级武器交易所` trade channel, `信息交换室` info room; `nLvl = 0`)<br />`1` = rank-restricted channel group (`idx` 4–20: trainee camp and rank-named channels, each gated by `nLvl`). |
+| `nKind` | `int` | NOT NULL | `0` | PK | Channel kind / sub-type code (`nKind`, default `0`). `0` on all 20 rows in backup (reserved kind field for channel grouping). |
+| `nLvl` | `int` | NOT NULL | `0` | PK | Minimum military rank tier required to enter channel (`nLvl`, default `0`). Verified from channel names in backup:<br />`0` = unrestricted / trainee (`無限頻道` `0`, `新兵訓練所` trainee camp `0`)<br />`1` = 二等兵 (Private)<br />`2` = 三等兵 (Private First Class)<br />`3` = 上等兵 (Corporal)<br />`4` = 准士 (Warrant/Staff Sergeant tier)<br />`5` = 尉官 (Company-grade officer)<br />`6` = 校官 (Field-grade officer)<br />`7` = 将官 (General officer) |
+| `nResv` | `int` | NOT NULL | `0` | PK | Reserved channel field (`nResv`, default `0`). `0` on all 20 rows in backup (part of composite PK in schema). |
+
+#### All 20 `ChannelBase` rows in backup (tabs trimmed)
+
+| `idx` | Channel name (`chChannelName` trimmed) | `nType` | `nLvl` |
+| --- | --- | --- | --- |
+| `1` | `无限频道` | `0` | `0` |
+| `2` | `中高级武器交易所` | `0` | `0` |
+| `3` | `信息交换室` | `0` | `0` |
+| `4` | `新兵训练所 1` | `1` | `0` |
+| `5` | `新兵训练所 2` | `1` | `0` |
+| `6` | `新兵训练所 3` | `1` | `0` |
+| `7` | `二等兵频道 1` | `1` | `1` |
+| `8` | `二等兵频道 2` | `1` | `1` |
+| `9` | `三等兵频道 1` | `1` | `2` |
+| `10` | `三等兵频道 2` | `1` | `2` |
+| `11` | `上等兵频道 1` | `1` | `3` |
+| `12` | `上等兵频道 2` | `1` | `3` |
+| `13` | `准士频道 1` | `1` | `4` |
+| `14` | `准士频道 2` | `1` | `4` |
+| `15` | `尉官频道 1` | `1` | `5` |
+| `16` | `尉官频道 2` | `1` | `5` |
+| `17` | `校官频道 1` | `1` | `6` |
+| `18` | `校官频道 2` | `1` | `6` |
+| `19` | `将官频道 1` | `1` | `7` |
+| `20` | `将官频道 2` | `1` | `7` |
+
+## Rankings & First-Day Rank Counters
+
+### CharRank
+
+Combined ranking snapshot table (`CharRankDay` copies all `CharMain` rows into `CharRank` via `TRUNCATE` + `INSERT`, so row counts match in backup). Serves as intermediate source for `CharRankExp` and `CharRankKill` in `CharRankDay` (`WHERE nStat = 0 AND nExp <> 0`), is queried directly by `LobbySvr.exe` (`SELECT TOP %d ... FROM charrank WHERE nStat=0 and nExp<>0 order by nexp desc, nkillnum desc, ndeadnum asc`), and is read by `ClanDayReset`.
+
+- **Columns:** 41 | **Rows in 2014 backup:** 6,365
+- **Declared primary key:** `chcharname`
+- **Non-PK indexes (non-unique):** `IX_CharRank` (`nStat`), `IX_CharRank_1` (`nExp`), `IX_CharRank_2` (`nKillNum`)
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `CharRankDay`, `ClanDayReset`
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nCharID` | `int` | NULL | — | — | Character numeric ID copied from `CharMain.nCharID` by `CharRankDay` (`int`, nullable, not identity here). |
+| `nStat` | `int` | NULL | — | — | Character status copied from `CharMain.nStat`. Ranking filters use `nStat = 0` for active characters (`CharRank` has `0` on 6,321 rows, `-1` on 31 rows, `7` on 13 rows; non-PK index `IX_CharRank(nStat)`). |
+| `chcharname` | `nvarchar(50)` | NOT NULL | — | PK | Character name (`chcharname`, `nvarchar(50)`, `NOT NULL`). Primary key of `CharRank` — one ranking snapshot row per character. |
+| `chaccount` | `nvarchar(50)` | NULL | — | — | Account name string (`chaccount`, usually `nvarchar(50)`). Logically matches `AccountMain.chAccountName` (no FK enforced). |
+| `tcreatetime` | `smalldatetime` | NULL | — | — | Creation timestamp (`smalldatetime`/`datetime`). On `AccountMain`: account creation time (`2004-09-22` to `2006-04-11` in backup, non-NULL). On character tables: character creation time copied from `CharMain`. |
+| `nNationType` | `int` | NULL | — | — | Nation faction. `1` = Kronoc, `2` = Cinor (`0` is only the unset state on the client create screen, which refuses it; backup rows have only `1` or `2`). |
+| `nSexType` | `int` | NULL | — | — | Sex/gender selector chosen at character creation: `0` or `1`. Stored and echoed as-is by server; maps 1:1 to uniform skin `nKind` (`0` ↔ `nKind = 0`, `1` ↔ `nKind = 1` in all 6,365 characters). |
+| `nHeadType` | `int` | NULL | — | — | Head appearance option ID selected on character create screen. Non-negative option index (observed `0`–`15` in backup). |
+| `nBodyType` | `int` | NULL | — | — | Body appearance option ID selected on create screen. Observed `0` (5,235 rows) and `1` (1,130 rows). |
+| `nHp` | `int` | NULL | — | — | Legacy HP field. Always `0` in the 1.6 `CharMain` backup; reset to `0` by `CharNameChangeSP` and `CharNameChangeNOSP` on rename. Sent in char info as `nHP` (not a live combat HP pool in lobby). |
+| `nSpeed` | `int` | NULL | — | — | Legacy speed stat. `NULL` for all rows in backup; read only by `ServiceManager.exe` (omitted from 1.6 `LobbySvr.exe` `charmain` SELECT column lists). |
+| `nclass` | `int` | NULL | — | — | Legacy class identifier. `NULL` for 6,358 of 6,365 rows and `0` for 7 rows in `CharMain` backup. Newer clients display a `nClasstTnkl` field; 1.6 server omits it. |
+| `nclasslevel` | `int` | NULL | — | — | Legacy class level. `NULL` for 6,358 rows and `0` for 7 rows in `CharMain` backup. Newer clients display `nClassLvTnkl`; 1.6 server omits it. |
+| `nExp` | `int` | NULL | — | — | Total experience points (`nExp`). Default `6000` on `CharMain`. `UpdateCharMainExp` adds a delta; `UpdateCharMain` overwrites it. Shop gates compare against `ItemBase.nMinExp` (`0`, `148233`, `4107306`). Observed `0`–`48,046,511`. |
+| `nKillNum` | `int` | NULL | — | — | Total kills (`nKillNum`). Non-negative integer; tie-breaker (`DESC`) after `nExp` in EXP rankings and primary sort in kill rankings. |
+| `nDeadNum` | `int` | NULL | — | — | Total deaths (`nDeadNum`). Non-negative integer; tie-breaker (`ASC`, fewer deaths rank higher) in rankings. |
+| `nMoney` | `int` | NULL | — | — | In-game gold balance (`nMoney`). Non-negative integer (hard cap `2,000,000,000` in playtime-reward proc `heatsvr.HEATGAME_LOGOUT_CHN`). Earned in matches, spent in shop (sell refunds `nPrice / 2`). |
+| `nRemainSkillSelect` | `int` | NULL | — | — | Remaining skill selection count. `NULL` for all rows in backup (included in SQL SELECT lists but unpopulated by 1.6 writes). |
+| `nRemainSkillPoint` | `int` | NULL | — | — | Unspent skill points available to allocate (note spelling `nRemainSkillpoint` vs `nRemainSkillPoint` varies by table). Non-negative integer (`0` most rows; `1`, `2`, or `NULL` in a few). Sent to client as `nRemainSkillPoint`. |
+| `nRank` | `int` | NULL | — | — | Rank position snapshot from `CharMain.nRank` (`0` = unranked, positive = rank position; not recomputed by `CharRankDay` itself — copied from `CharMain`). |
+| `nTotalRank` | `int` | NULL | — | — | Overall / total rank snapshot (`nTotalRank`) copied from `CharMain.nTotalRank` (`0` on almost all rows, `NULL` in a few legacy rows; nullable here). |
+| `nFacetype` | `int` | NULL | — | — | Face appearance option ID selected on create screen. Non-negative option index (observed `0`–`4`). |
+| `nHairtype` | `int` | NULL | — | — | Hair appearance option ID selected on create screen. Non-negative option index (observed `0`–`4`). |
+| `nPlayRound` | `int` | NULL | — | — | Rounds played (`nPlayRound`). Cumulative non-negative integer on character/rank tables (observed `0`–`1,702`). |
+| `nPlayAlive` | `int` | NULL | — | — | Total survival / alive-play counter (`nPlayAlive`) on character/rank tables — non-negative integer accumulated over matches (default `0` on `CharMain`). Copied from `CharMain.nPlayAlive` into ranking tables. (Different from `GameLog.nPlayAlive` which is a per-match `0`/`1` flag.) |
+| `nHeadShot` | `int` | NULL | — | — | Headshot kills (`nHeadShot`). On character/rank tables: cumulative count from `UpdateRank` (`0x3022`); on `heatsvrlog.GameLog`: per-match count (observed non-negative integers). |
+| `nFirstKill` | `int` | NULL | — | — | First-kill count (`nFirstKill`, first kill of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed per match). |
+| `nFirstDead` | `int` | NULL | — | — | First-death count (`nFirstDead`, first death of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nDoubleKill` | `int` | NULL | — | — | Double-kill count (`nDoubleKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`22` observed). |
+| `nMultiKill` | `int` | NULL | — | — | Multi-kill count (`nMultiKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nUnbelievable` | `int` | NULL | — | — | "Unbelievable" streak count (`nUnbelievable`). Mostly `0` or positive integers (`0`–`29` observed); `-1` also appears in 2,743 `CharMain` rows (legacy sentinel). |
+| `nBombPlant` | `int` | NULL | — | — | Bomb-plant count (`nBombPlant`). Mostly `0` or positive integers (`0`–`8` observed); `-1` also appears in 2,751 `CharMain` rows (legacy sentinel). |
+| `nBombDefused` | `int` | NULL | — | — | Bomb-defuse count (`nBombDefused`). Non-negative integer (`0`–`19` cumulative on characters, `0`–`4` per match in `GameLog`). |
+| `nSuicide` | `int` | NULL | — | — | Suicide count (`nSuicide`). Non-negative integer (`0`–`19` cumulative observed, `0`–`11` per match in `GameLog`). |
+| `nTeamKill` | `int` | NULL | — | — | Team-kill count (`nTeamKill`). Non-negative integer (`0`–`13` cumulative observed). |
+| `tGameTime` | `int` | NULL | — | — | Cumulative play-time counter (`tGameTime`) in minutes copied from `CharMain.tGameTime` into character ranking/log snapshot tables (`0`–`28,198` in `CharMain`). |
+| `nWin` | `int` | NULL | `0` | — | Win count (`nWin`, from `nWinCount` in `0x3022` UpdateRank). Non-negative integer; default `0` on `CharMain`/`CharRank`. |
+| `nLose` | `int` | NULL | `0` | — | Loss count (`nLose`, from `nLoseCount` in `0x3022` UpdateRank). Non-negative integer; default `0` on `CharMain`/`CharRank`. |
+| `nClanID` | `int` | NOT NULL | `-1` | — | Clan ID reference. `-1` = no clan (default); positive integer = `ClanMain.nClanID` (member, leader, or pending applicant). No FK constraint in database. |
+| `tClan` | `smalldatetime` | NOT NULL | `'2001-01-01 01:01:01'` | — | Clan-state timestamp (`tClan`). Updated to `GETDATE()` by `SetCharClanStat` and `SetClanJoinWaitCharList`; default `'2001-01-01 01:01:01'` for clanless characters. |
+| `nClanStat` | `int` | NOT NULL | `0` | — | Clan membership state (paired with `nClanID`):<br />`0` = regular clan member (when `nClanID` valid) or clanless state (when `nClanID = -1`)<br />`1` = clan master / leader<br />`2` = pending join applicant (`SetClanJoinWaitCharList`)<br />Client clan chat requires `nClanStat < 2`. |
+
+### CharRankExp
+
+EXP-sorted character ranking table (fewer rows than `CharRank` because `CharRankDay` only inserts `nStat = 0 AND nExp <> 0` rows). Read by `LobbySvr` `SELECT TOP %d ... FROM charrankExp order by nexp desc, nKillNum desc, ndeadnum asc` and used by `GetRankOfCharRank` (`@nType = 0`). `nRank` positions computed by `DayCharRankExpKill`.
+
+- **Columns:** 42 | **Rows in 2014 backup:** 6,148
+- **Declared primary key:** `idx`
+- **Non-PK indexes (non-unique):** `IX_CharRankExp` (`chcharname`), `IX_CharRankExp_1` (`nExp`)
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `CharRankDay`, `DayCharRankExpKill`, `GetRankOfCharRank`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` PK (`1`–`6,148` in backup). `DayCharRankExpKill` loops `@nReNum` down from `10,000` to `1` matching `WHERE idx = @nReNum` to assign `nRank`. |
+| `nCharID` | `int` | NULL | — | — | Character numeric ID (`nCharID`, `int`, nullable). Copied from `CharMain.nCharID` via `CharRank` snapshot. |
+| `nStat` | `int` | NULL | — | — | Character status copied during `CharRankDay` (populated from `CharRank WHERE nStat=0 and nExp<>0`, so effectively `0` for rows built by proc; column itself nullable, default `NULL`). |
+| `chcharname` | `nvarchar(50)` | NOT NULL | — | — | Character name (`chcharname`, `nvarchar(50)`, `NOT NULL`). Indexed by `IX_CharRankExp(chcharname)` for per-character rank lookup (`GetRankOfCharRank` queries by `chcharname`). |
+| `chaccount` | `nvarchar(50)` | NULL | — | — | Account name string (`chaccount`, usually `nvarchar(50)`). Logically matches `AccountMain.chAccountName` (no FK enforced). |
+| `tcreatetime` | `smalldatetime` | NULL | — | — | Creation timestamp (`smalldatetime`/`datetime`). On `AccountMain`: account creation time (`2004-09-22` to `2006-04-11` in backup, non-NULL). On character tables: character creation time copied from `CharMain`. |
+| `nNationType` | `int` | NULL | — | — | Nation faction. `1` = Kronoc, `2` = Cinor (`0` is only the unset state on the client create screen, which refuses it; backup rows have only `1` or `2`). |
+| `nSexType` | `int` | NULL | — | — | Sex/gender selector chosen at character creation: `0` or `1`. Stored and echoed as-is by server; maps 1:1 to uniform skin `nKind` (`0` ↔ `nKind = 0`, `1` ↔ `nKind = 1` in all 6,365 characters). |
+| `nHeadType` | `int` | NULL | — | — | Head appearance option ID selected on character create screen. Non-negative option index (observed `0`–`15` in backup). |
+| `nBodyType` | `int` | NULL | — | — | Body appearance option ID selected on create screen. Observed `0` (5,235 rows) and `1` (1,130 rows). |
+| `nHp` | `int` | NULL | — | — | Legacy HP field. Always `0` in the 1.6 `CharMain` backup; reset to `0` by `CharNameChangeSP` and `CharNameChangeNOSP` on rename. Sent in char info as `nHP` (not a live combat HP pool in lobby). |
+| `nSpeed` | `int` | NULL | — | — | Legacy speed stat. `NULL` for all rows in backup; read only by `ServiceManager.exe` (omitted from 1.6 `LobbySvr.exe` `charmain` SELECT column lists). |
+| `nclass` | `int` | NULL | — | — | Legacy class identifier. `NULL` for 6,358 of 6,365 rows and `0` for 7 rows in `CharMain` backup. Newer clients display a `nClasstTnkl` field; 1.6 server omits it. |
+| `nclasslevel` | `int` | NULL | — | — | Legacy class level. `NULL` for 6,358 rows and `0` for 7 rows in `CharMain` backup. Newer clients display `nClassLvTnkl`; 1.6 server omits it. |
+| `nExp` | `int` | NULL | — | — | Total experience points (`nExp`). Default `6000` on `CharMain`. `UpdateCharMainExp` adds a delta; `UpdateCharMain` overwrites it. Shop gates compare against `ItemBase.nMinExp` (`0`, `148233`, `4107306`). Observed `0`–`48,046,511`. |
+| `nKillNum` | `int` | NULL | — | — | Total kills (`nKillNum`). Non-negative integer; tie-breaker (`DESC`) after `nExp` in EXP rankings and primary sort in kill rankings. |
+| `nDeadNum` | `int` | NULL | — | — | Total deaths (`nDeadNum`). Non-negative integer; tie-breaker (`ASC`, fewer deaths rank higher) in rankings. |
+| `nMoney` | `int` | NULL | — | — | In-game gold balance (`nMoney`). Non-negative integer (hard cap `2,000,000,000` in playtime-reward proc `heatsvr.HEATGAME_LOGOUT_CHN`). Earned in matches, spent in shop (sell refunds `nPrice / 2`). |
+| `nRemainSkillSelect` | `int` | NULL | — | — | Remaining skill selection count. `NULL` for all rows in backup (included in SQL SELECT lists but unpopulated by 1.6 writes). |
+| `nRemainSkillPoint` | `int` | NULL | — | — | Unspent skill points available to allocate (note spelling `nRemainSkillpoint` vs `nRemainSkillPoint` varies by table). Non-negative integer (`0` most rows; `1`, `2`, or `NULL` in a few). Sent to client as `nRemainSkillPoint`. |
+| `nRank` | `int` | NULL | — | — | 1-based rank position by EXP (`nRank`), computed by `DayCharRankExpKill` as `1 + count(rows in CharRankExp with greater nExp)`. Ties can share rank numbers. Top rows: `1` (48M exp), `2` (15M), `3` (13.5M). |
+| `nTotalRank` | `int` | NULL | — | — | Overall / total rank snapshot (`nTotalRank`) copied from `CharMain.nTotalRank` (`0` on almost all rows, `NULL` in a few legacy rows; nullable here). |
+| `nFacetype` | `int` | NULL | — | — | Face appearance option ID selected on create screen. Non-negative option index (observed `0`–`4`). |
+| `nHairtype` | `int` | NULL | — | — | Hair appearance option ID selected on create screen. Non-negative option index (observed `0`–`4`). |
+| `nPlayRound` | `int` | NULL | — | — | Rounds played (`nPlayRound`). Cumulative non-negative integer on character/rank tables (observed `0`–`1,702`). |
+| `nPlayAlive` | `int` | NULL | — | — | Total survival / alive-play counter (`nPlayAlive`) on character/rank tables — non-negative integer accumulated over matches (default `0` on `CharMain`). Copied from `CharMain.nPlayAlive` into ranking tables. (Different from `GameLog.nPlayAlive` which is a per-match `0`/`1` flag.) |
+| `nHeadShot` | `int` | NULL | — | — | Headshot kills (`nHeadShot`). On character/rank tables: cumulative count from `UpdateRank` (`0x3022`); on `heatsvrlog.GameLog`: per-match count (observed non-negative integers). |
+| `nFirstKill` | `int` | NULL | — | — | First-kill count (`nFirstKill`, first kill of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed per match). |
+| `nFirstDead` | `int` | NULL | — | — | First-death count (`nFirstDead`, first death of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nDoubleKill` | `int` | NULL | — | — | Double-kill count (`nDoubleKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`22` observed). |
+| `nMultiKill` | `int` | NULL | — | — | Multi-kill count (`nMultiKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nUnbelievable` | `int` | NULL | — | — | "Unbelievable" streak count (`nUnbelievable`). Mostly `0` or positive integers (`0`–`29` observed); `-1` also appears in 2,743 `CharMain` rows (legacy sentinel). |
+| `nBombPlant` | `int` | NULL | — | — | Bomb-plant count (`nBombPlant`). Mostly `0` or positive integers (`0`–`8` observed); `-1` also appears in 2,751 `CharMain` rows (legacy sentinel). |
+| `nBombDefused` | `int` | NULL | — | — | Bomb-defuse count (`nBombDefused`). Non-negative integer (`0`–`19` cumulative on characters, `0`–`4` per match in `GameLog`). |
+| `nSuicide` | `int` | NULL | — | — | Suicide count (`nSuicide`). Non-negative integer (`0`–`19` cumulative observed, `0`–`11` per match in `GameLog`). |
+| `nTeamKill` | `int` | NULL | — | — | Team-kill count (`nTeamKill`). Non-negative integer (`0`–`13` cumulative observed). |
+| `tGameTime` | `int` | NULL | — | — | Cumulative play-time counter (`tGameTime`) in minutes copied from `CharMain.tGameTime` into character ranking/log snapshot tables (`0`–`28,198` in `CharMain`). |
+| `nWin` | `int` | NULL | `0` | — | Win count (`nWin`, from `nWinCount` in `0x3022` UpdateRank). Non-negative integer; default `0` on `CharMain`/`CharRank`. |
+| `nLose` | `int` | NULL | `0` | — | Loss count (`nLose`, from `nLoseCount` in `0x3022` UpdateRank). Non-negative integer; default `0` on `CharMain`/`CharRank`. |
+| `nClanID` | `int` | NOT NULL | `-1` | — | Clan ID reference. `-1` = no clan (default); positive integer = `ClanMain.nClanID` (member, leader, or pending applicant). No FK constraint in database. |
+| `tClan` | `smalldatetime` | NOT NULL | `'2001-01-01 01:01:01'` | — | Clan-state timestamp (`tClan`). Updated to `GETDATE()` by `SetCharClanStat` and `SetClanJoinWaitCharList`; default `'2001-01-01 01:01:01'` for clanless characters. |
+| `nClanStat` | `int` | NOT NULL | `0` | — | Clan membership state (paired with `nClanID`):<br />`0` = regular clan member (when `nClanID` valid) or clanless state (when `nClanID = -1`)<br />`1` = clan master / leader<br />`2` = pending join applicant (`SetClanJoinWaitCharList`)<br />Client clan chat requires `nClanStat < 2`. |
+
+### CharRankKill
+
+Kill-sorted character ranking table. Populated by `CharRankDay` with `nStat = 0 AND nExp <> 0` characters. Queried by `LobbySvr` `SELECT TOP %d ... FROM charrankKill order by nKillNum desc, nexp desc, ndeadnum asc` and `GetRankOfCharRank` (`@nType != 0`). `nRank` positions by kills computed by `DayCharRankExpKill`.
+
+- **Columns:** 42 | **Rows in 2014 backup:** 6,148
+- **Declared primary key:** `idx`
+- **Non-PK indexes (non-unique):** `IX_CharRankKill` (`chcharname`), `IX_CharRankKill_1` (`nKillNum`)
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `CharRankDay`, `DayCharRankExpKill`, `GetRankOfCharRank`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` PK (`1`–`6,148` in backup). Referenced by `DayCharRankExpKill` loop over `idx` to update `nRank`. |
+| `nCharID` | `int` | NULL | — | — | Character numeric ID (`nCharID`, `int`, nullable). Copied from `CharMain.nCharID` via `CharRank` snapshot. |
+| `nStat` | `int` | NULL | — | — | Character status copied during `CharRankDay` (from `CharRank WHERE nStat=0 and nExp<>0` — effectively `0` on proc-built rows). |
+| `chcharname` | `nvarchar(50)` | NOT NULL | — | — | Character name (`chcharname`, `nvarchar(50)`, `NOT NULL`). Indexed by `IX_CharRankKill(chcharname)`. |
+| `chaccount` | `nvarchar(50)` | NULL | — | — | Account name string (`chaccount`, usually `nvarchar(50)`). Logically matches `AccountMain.chAccountName` (no FK enforced). |
+| `tcreatetime` | `smalldatetime` | NULL | — | — | Creation timestamp (`smalldatetime`/`datetime`). On `AccountMain`: account creation time (`2004-09-22` to `2006-04-11` in backup, non-NULL). On character tables: character creation time copied from `CharMain`. |
+| `nNationType` | `int` | NULL | — | — | Nation faction. `1` = Kronoc, `2` = Cinor (`0` is only the unset state on the client create screen, which refuses it; backup rows have only `1` or `2`). |
+| `nSexType` | `int` | NULL | — | — | Sex/gender selector chosen at character creation: `0` or `1`. Stored and echoed as-is by server; maps 1:1 to uniform skin `nKind` (`0` ↔ `nKind = 0`, `1` ↔ `nKind = 1` in all 6,365 characters). |
+| `nHeadType` | `int` | NULL | — | — | Head appearance option ID selected on character create screen. Non-negative option index (observed `0`–`15` in backup). |
+| `nBodyType` | `int` | NULL | — | — | Body appearance option ID selected on create screen. Observed `0` (5,235 rows) and `1` (1,130 rows). |
+| `nHp` | `int` | NULL | — | — | Legacy HP field. Always `0` in the 1.6 `CharMain` backup; reset to `0` by `CharNameChangeSP` and `CharNameChangeNOSP` on rename. Sent in char info as `nHP` (not a live combat HP pool in lobby). |
+| `nSpeed` | `int` | NULL | — | — | Legacy speed stat. `NULL` for all rows in backup; read only by `ServiceManager.exe` (omitted from 1.6 `LobbySvr.exe` `charmain` SELECT column lists). |
+| `nclass` | `int` | NULL | — | — | Legacy class identifier. `NULL` for 6,358 of 6,365 rows and `0` for 7 rows in `CharMain` backup. Newer clients display a `nClasstTnkl` field; 1.6 server omits it. |
+| `nclasslevel` | `int` | NULL | — | — | Legacy class level. `NULL` for 6,358 rows and `0` for 7 rows in `CharMain` backup. Newer clients display `nClassLvTnkl`; 1.6 server omits it. |
+| `nExp` | `int` | NULL | — | — | Total experience points (`nExp`). Default `6000` on `CharMain`. `UpdateCharMainExp` adds a delta; `UpdateCharMain` overwrites it. Shop gates compare against `ItemBase.nMinExp` (`0`, `148233`, `4107306`). Observed `0`–`48,046,511`. |
+| `nKillNum` | `int` | NULL | — | — | Total kills (`nKillNum`). Non-negative integer; tie-breaker (`DESC`) after `nExp` in EXP rankings and primary sort in kill rankings. |
+| `nDeadNum` | `int` | NULL | — | — | Total deaths (`nDeadNum`). Non-negative integer; tie-breaker (`ASC`, fewer deaths rank higher) in rankings. |
+| `nMoney` | `int` | NULL | — | — | In-game gold balance (`nMoney`). Non-negative integer (hard cap `2,000,000,000` in playtime-reward proc `heatsvr.HEATGAME_LOGOUT_CHN`). Earned in matches, spent in shop (sell refunds `nPrice / 2`). |
+| `nRemainSkillSelect` | `int` | NULL | — | — | Remaining skill selection count. `NULL` for all rows in backup (included in SQL SELECT lists but unpopulated by 1.6 writes). |
+| `nRemainSkillPoint` | `int` | NULL | — | — | Unspent skill points available to allocate (note spelling `nRemainSkillpoint` vs `nRemainSkillPoint` varies by table). Non-negative integer (`0` most rows; `1`, `2`, or `NULL` in a few). Sent to client as `nRemainSkillPoint`. |
+| `nRank` | `int` | NULL | — | — | 1-based rank position by kills (`nRank`), computed by `DayCharRankExpKill` as `1 + count(rows in CharRankKill with greater nKillNum)`. |
+| `nTotalRank` | `int` | NULL | — | — | Overall / total rank snapshot (`nTotalRank`) copied from `CharMain.nTotalRank` (`0` on almost all rows, `NULL` in a few legacy rows; nullable here). |
+| `nFacetype` | `int` | NULL | — | — | Face appearance option ID selected on create screen. Non-negative option index (observed `0`–`4`). |
+| `nHairtype` | `int` | NULL | — | — | Hair appearance option ID selected on create screen. Non-negative option index (observed `0`–`4`). |
+| `nPlayRound` | `int` | NULL | — | — | Rounds played (`nPlayRound`). Cumulative non-negative integer on character/rank tables (observed `0`–`1,702`). |
+| `nPlayAlive` | `int` | NULL | — | — | Total survival / alive-play counter (`nPlayAlive`) on character/rank tables — non-negative integer accumulated over matches (default `0` on `CharMain`). Copied from `CharMain.nPlayAlive` into ranking tables. (Different from `GameLog.nPlayAlive` which is a per-match `0`/`1` flag.) |
+| `nHeadShot` | `int` | NULL | — | — | Headshot kills (`nHeadShot`). On character/rank tables: cumulative count from `UpdateRank` (`0x3022`); on `heatsvrlog.GameLog`: per-match count (observed non-negative integers). |
+| `nFirstKill` | `int` | NULL | — | — | First-kill count (`nFirstKill`, first kill of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed per match). |
+| `nFirstDead` | `int` | NULL | — | — | First-death count (`nFirstDead`, first death of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nDoubleKill` | `int` | NULL | — | — | Double-kill count (`nDoubleKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`22` observed). |
+| `nMultiKill` | `int` | NULL | — | — | Multi-kill count (`nMultiKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nUnbelievable` | `int` | NULL | — | — | "Unbelievable" streak count (`nUnbelievable`). Mostly `0` or positive integers (`0`–`29` observed); `-1` also appears in 2,743 `CharMain` rows (legacy sentinel). |
+| `nBombPlant` | `int` | NULL | — | — | Bomb-plant count (`nBombPlant`). Mostly `0` or positive integers (`0`–`8` observed); `-1` also appears in 2,751 `CharMain` rows (legacy sentinel). |
+| `nBombDefused` | `int` | NULL | — | — | Bomb-defuse count (`nBombDefused`). Non-negative integer (`0`–`19` cumulative on characters, `0`–`4` per match in `GameLog`). |
+| `nSuicide` | `int` | NULL | — | — | Suicide count (`nSuicide`). Non-negative integer (`0`–`19` cumulative observed, `0`–`11` per match in `GameLog`). |
+| `nTeamKill` | `int` | NULL | — | — | Team-kill count (`nTeamKill`). Non-negative integer (`0`–`13` cumulative observed). |
+| `tGameTime` | `int` | NULL | — | — | Cumulative play-time counter (`tGameTime`) in minutes copied from `CharMain.tGameTime` into character ranking/log snapshot tables (`0`–`28,198` in `CharMain`). |
+| `nWin` | `int` | NULL | — | — | Win count (`nWin`, from `nWinCount` in `0x3022` UpdateRank). Non-negative integer; default `0` on `CharMain`/`CharRank`. |
+| `nLose` | `int` | NULL | — | — | Loss count (`nLose`, from `nLoseCount` in `0x3022` UpdateRank). Non-negative integer; default `0` on `CharMain`/`CharRank`. |
+| `nClanID` | `int` | NOT NULL | — | — | Clan ID reference. `-1` = no clan (default); positive integer = `ClanMain.nClanID` (member, leader, or pending applicant). No FK constraint in database. |
+| `tClan` | `smalldatetime` | NOT NULL | — | — | Clan-state timestamp (`tClan`). Updated to `GETDATE()` by `SetCharClanStat` and `SetClanJoinWaitCharList`; default `'2001-01-01 01:01:01'` for clanless characters. |
+| `nClanStat` | `int` | NOT NULL | — | — | Clan membership state (paired with `nClanID`):<br />`0` = regular clan member (when `nClanID` valid) or clanless state (when `nClanID = -1`)<br />`1` = clan master / leader<br />`2` = pending join applicant (`SetClanJoinWaitCharList`)<br />Client clan chat requires `nClanStat < 2`. |
+
+### RankFirstDayCount
+
+Daily first-place / streak tracking per `(nType, nNation)`. Maintained only via `EXEC SetRankFirst` (called by `LobbySvr.exe`), which increments consecutive count for the current holder or replaces the row for that `(nType, nNation)` when holder changes.
+
+- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Declared primary key:** `nIdx`
+- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `SetRankFirst`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` surrogate PK (table has 0 rows in backup). |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | Character holding the first-place/first-day streak (`chCharName`, `nvarchar(50)`, default `NULL` — schema default none). Written by `SetRankFirst`. |
+| `nFirstDayCount` | `int` | NOT NULL | `0` | — | Accumulated first-place count for `(chCharName, nType, nNation)` (`int`, default `0`). `SetRankFirst` increments it by `1` if a row exists, otherwise deletes existing row(s) for `(nType, nNation)` and inserts `1` (so only the latest holder's streak is kept!). |
+| `nType` | `int` | NOT NULL | `-1` | — | Ranking category selector (`nType`, default `-1`). Passed by `SetRankFirst` from LobbySvr; matches ranking types such as `0` (EXP category, as in `GetRankOfCharRank` where `@nType = 0` uses `CharRankExp`) and `1` (kill category, non-zero branch uses `CharRankKill`). |
+| `nNation` | `int` | NOT NULL | `-1` | — | Nation faction for first-day rank tracking (`nNation`, default `-1` in schema): `1` = Kronoc, `2` = Cinor (part of the unique-per-day grouping `(nType, nNation)` replaced by `SetRankFirst`). |

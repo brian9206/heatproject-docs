@@ -1,0 +1,222 @@
+---
+title: "heatsvrlog 資料表"
+description: "`heatsvrlog` 日誌資料庫：全部 7 張表的完整欄位型別與可能值說明。"
+---
+
+<Callout type="warn" title="版本說明">
+
+本節內容以 2004 年外洩的 1.6 伺服器端版本為準（1.6-based 分析）。欄位定義與資料內容來自將 1.6 部署的 SQL Server 2014 備份（`db/*_2014.bak`）還原後匯出的 schema，並以 REA 對照 1.6 伺服器端二進位檔驗證。1.9 從未有公開外洩的伺服器端版本，因此本文件不涵蓋 1.9 的資料庫細節。
+
+</Callout>
+
+`heatsvrlog` 是稽核日誌資料庫，內有 **7 張使用者資料表**（另有 `dtproperties`）與 **7 個遊戲預存程序**。下方所有表結構定義都來自還原 `db/heatsvrlog_2014.bak`。
+
+**日誌資料如何寫入 `heatsvrlog`（已由二進位檔驗證）：**
+- `LobbySvr.exe` 二進位中同時含有兩組 SQL Server DSN 字串：`DSN=HeatSvr;UID=HeatSvr;PWD=%s`（主業務資料庫 `heatsvr`）與 `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s`（**日誌資料庫 `heatsvrlog`**）。
+- 7 張日誌表中有 6 張是透過 `LobbySvr.exe` 對 `HeatSvrLog` 連線執行 `EXEC` 日誌預存程序寫入的（`SetGameLog`、`GetIdxOfGame`、`SetItemLogSP`、`SetCheatCharLogSP`、`SetGenItemLog`、`SetClanGameLog`——包含維護用 `idxreset` 在內共 7 個日誌預存程序全部建立在 `heatsvrlog` 裡！）。第 7 張表 `TradeItemLog` 則是 `LobbySvr.exe` 透過 `HeatSvrLog` 連線以 **inline `insert into TradeItemLog(...)`** 直接寫入。
+- `LogSvr.exe` 同樣連結 `ODBC32.dll` 且含有 `DSN=HeatSvrLog` 與 `DSN=HeatSvr` 連線字串（網路分析也顯示 LobbySvr 會透過 TCP 20001 轉送日誌給 LogSvr），但 `LogSvr.exe` 字串中**沒有**直接的日誌表 SQL 字面值——具體能對應到這些表與預存程序的 SQL 與 `EXEC` 字串都在 `LobbySvr.exe` 內。
+- `DoobicServer.exe`、`server.dll` 與 `CShell.dll` 內**沒有 SQL**——遊戲伺服器把結算結果以封包傳給 `LobbySvr.exe`（`0x3010`/`0x301f`/`0x3022`/`0x3023` 系列），再由 `LobbySvr.exe` 寫入 `heatsvrlog`。
+
+日誌預存程序的完整參數清單與內部行為請見 [預存程序](/zh/database/stored-procedures) 頁的 `heatsvrlog` 區段。
+
+## 各日誌表的寫入方式
+
+| 資料表 | 寫入方式 | 寫入的二進位檔與 DSN | 說明 |
+| --- | --- | --- | --- |
+| `GameLog` | `SetGameLog` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | 每個角色的單場對局結算（備份 281,980 筆）。 |
+| `GameRoomLog` | `GetIdxOfGame` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | 房間開局記錄；proc 固定回 `1` 而非新列 `nIdx`。 |
+| `CheatCharLog` | `SetCheatCharLogSP` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | Client 外掛回報封包 `0x4723`（`nReason` 寫入 `nType`）；`nResv` 寫死為 `0`。 |
+| `SelItemLog` | `SetItemLogSP` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | 須同時符合交易成功、`nPrice > 200,000` 且 `nLogStat != 0`；`nResv` = `1` 買入 / `0` 賣出。 |
+| `ClanGameLog` | `SetClanGameLog` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | 來自 DoobicServer 公會戰結算封包 `0x3023`；備份 0 筆。 |
+| `GenItemLog` | `SetGenItemLog` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | 將 `@chRoomName` 寫入 `chCharName`；`nCharID` 保留預設 `-1`；備份 0 筆。 |
+| `TradeItemLog` | Inline `insert into TradeItemLog(...)` | `LobbySvr.exe` (`HeatSvrLog` DSN) | 玩家間直接交易；備份 5,180 筆。 |
+
+## 日誌資料表欄位定義
+
+### GameLog
+
+每角色每場對局結果日誌（所有備份中最大的表）。由 **`LobbySvr.exe` 透過它的 `HeatSvrLog` DSN 連線**（二進位中的 `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` 字串）呼叫 `EXEC SetGameLog` 寫入。記錄房間/場次/隊伍編號、經驗/金幣/擊殺/死亡/勝/敗計數與戰鬥統計（爆頭、首殺/首死、雙殺/連殺/Unbelievable、裝彈/拆彈、自殺、隊殺、遊戲時間與 `nPlayAlive` 旗標）。
+
+- **欄位數:** 25 | **2014 備份中的列數:** 281,980
+- **Schema 宣告的主鍵:** `nidx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`SetGameLog`, `idxreset`；含有其中部分程序 `EXEC` 字串的二進位檔：`LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int` 自動遞增代理主鍵。唯一識別本表中的每一列資料。 |
+| `chCharName` | `nvarchar(50)` | NOT NULL | — | — | 本場對局日誌玩家的角色名稱（`chCharName`，`nvarchar(50)`，`NOT NULL`）。由 `SetGameLog` 的 `@chCharName` 傳入。`heatsvrlog.idxreset` 也以此欄比對角色並回填 `nCharID`。 |
+| `tTime` | `smalldatetime` | NULL | — | — | 日誌寫入時間（`tTime`，`smalldatetime`，允許 `NULL`）。由 `SetGameLog` 的 INSERT 在記錄對局結果時設為 `GETDATE()`。 |
+| `nRoomID` | `int` | NULL | — | — | 房間 / 遊戲伺服器實例 ID（`nRoomID`）。備份觀測 `0`–`11`（`0` 最多：74,334 筆，其次 `1`：57,575、`2`：51,083）。對應玩家所玩的房間。 |
+| `nGameIdx` | `int` | NULL | — | — | 房間內的對局場次編號（`nGameIdx`）。觀測值 `0`–`32,765`（隨該房間實例遊玩場次遞增；由 `SetGameLog` 的 `@nGameIdx` 傳入）。 |
+| `nTeam` | `int` | NULL | — | — | 玩家在該場對局的隊伍編號（`nTeam`）。觀測值 `1`（143,659 筆）與 `2`（138,321 筆）——兩個對立隊伍（隊伍 1 / 隊伍 2，與國家/隊伍編號 `1`、`2` 對應）。 |
+| `nGetExp` | `int` | NULL | — | — | 本場對局獲得的經驗值（`nGetExp`）。非負整數（單場觀測 `0` 至 `21,161`）；對局結算時透過 `UpdateCharMainExp` 加到 `CharMain.nExp`。 |
+| `nGetMoney` | `int` | NULL | — | — | 本場對局獲得的金幣（`nGetMoney`）。對局獲得的非負整數金幣；結算時加入角色 `nMoney`。 |
+| `nGetKill` | `int` | NULL | — | — | 玩家在本場對局的擊殺數（`nGetKill`）。非負整數（單場觀測 `0`–`100`）。 |
+| `nGetDead` | `int` | NULL | — | — | 玩家在本場對局的死亡次數（`nGetDead`）。本場陣亡次數的非負整數。 |
+| `nGetWin` | `int` | NULL | — | — | 本場結算回報的獲勝計數（`nGetWin`）。觀測值 `0`–`20`（非單純 `0`/`1` 旗標——`0` 有 66,506 筆、`1` 有 34,321 筆，最高到 `20`）。 |
+| `nGetLose` | `int` | NULL | — | — | 本場結算回報的落敗計數（`nGetLose`）。觀測值 `0`–`20`（與 `nGetWin` 成對的統計計數）。 |
+| `nCharID` | `int` | NULL | — | — | 玩家的角色數值 ID（`nCharID`，`int`，允許 `NULL`）。由 `SetGameLog`（`@nCharID`）寫入，並可由 `heatsvrlog.idxreset` 修復（該程序依 `heatsvr.dbo.charmain` 的 `nCharID` 迴圈，按 `chcharname` 更新 `GameLog.nCharID`）。 |
+| `nHeadShot` | `int` | NULL | — | — | 爆頭擊殺數（`nHeadShot`）。角色/排行榜表中為由 `UpdateRank`（`0x3022`）累加的次數；在 `heatsvrlog.GameLog` 中為單場次數（非負整數）。 |
+| `nFirstKill` | `int` | NULL | — | — | 首殺次數（`nFirstKill`，每回合第一個擊殺）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`20`）。 |
+| `nFirstDead` | `int` | NULL | — | — | 首死次數（`nFirstDead`，每回合第一個陣亡）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`20`）。 |
+| `nDoubleKill` | `int` | NULL | — | — | 雙殺次數（`nDoubleKill`）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`22`）。 |
+| `nMultiKill` | `int` | NULL | — | — | 連殺次數（`nMultiKill`）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`20`）。 |
+| `nUnbelievable` | `int` | NULL | — | — | 「Unbelievable」高連殺次數（`nUnbelievable`）。多為 `0` 或正整數（觀測 `0`–`29`）；另有 2,743 筆 `CharMain` 資料為 `-1`（舊版哨兵值）。 |
+| `nBombPlant` | `int` | NULL | — | — | 裝置炸彈次數（`nBombPlant`）。多為 `0` 或正整數（觀測 `0`–`8`）；另有 2,751 筆 `CharMain` 資料為 `-1`（舊版哨兵值）。 |
+| `nBombDefused` | `int` | NULL | — | — | 拆除炸彈次數（`nBombDefused`）。非負整數（角色累積觀測 `0`–`19`，`GameLog` 單場觀測 `0`–`4`）。 |
+| `nSuicide` | `int` | NULL | — | — | 自殺次數（`nSuicide`）。非負整數（累積觀測 `0`–`19`，`GameLog` 單場觀測 `0`–`11`）。 |
+| `nTeamKill` | `int` | NULL | — | — | 誤殺隊友次數（`nTeamKill`）。非負整數（累積觀測 `0`–`13`）。 |
+| `tGameTime` | `int` | NULL | — | — | 本筆對局記錄的遊戲時間計數（`tGameTime`）。觀測值 `0`–`222`（平均 `11`，屬於單場遊戲分鐘數量級）。 |
+| `nPlayAlive` | `int` | NULL | — | — | 本筆對局日誌的生存狀態旗標（`nPlayAlive`）：`0`（262,342 筆）或 `1`（19,638 筆）。此處為旗標值（與角色表的累積計數不同）。 |
+
+### GameRoomLog
+
+遊戲房間開局記錄。由 `LobbySvr.exe` 透過 `HeatSvrLog` DSN 呼叫 `EXEC GetIdxOfGame` 寫入。記錄房間名稱、開始時間、房間 ID 與開局設定（回合數、類型、模式、當前/最大人數、地圖 ID、任務、擊殺上限、等級限制）。
+
+- **欄位數:** 13 | **2014 備份中的列數:** 21,468
+- **Schema 宣告的主鍵:** `nIdx`
+- **非主鍵索引（非唯一）:** `IX_GameRoomLog` (`nIdx`, `tStartTime`, `nRoomID`)
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`GetIdxOfGame`；含有其中部分程序 `EXEC` 字串的二進位檔：`LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 主鍵。房間日誌列 ID。注意 `GetIdxOfGame` **不會**回傳此 `nIdx`——程序最後是 `SELECT @bCount = 1`（固定回傳 `1`）。 |
+| `chRoomName` | `nvarchar(50)` | NULL | — | — | 遊戲房間名稱字串（`chRoomName`，`nvarchar(50)`，允許 `NULL`）。透過 `GetIdxOfGame` 的 `@chRoomName` 傳入並在開局時記錄。 |
+| `tStartTime` | `smalldatetime` | NULL | — | — | 房間對局開始時間（`tStartTime`，`smalldatetime`，允許 `NULL`）。由 `GetIdxOfGame` 在 INSERT 時設為 `GETDATE()`。 |
+| `nRoomID` | `int` | NULL | — | — | 遊戲伺服器 / 房間 ID（`nRoomID`，int）。備份觀測 `0`–`11`（房間實例編號；與 `GameLog.nRoomID` 及 `LaunchSvr` 遊戲伺服器 ID `nGSID` 同一編號空間）。有 `IX_GameRoomLog` 索引。 |
+| `nRound` | `int` | NULL | — | — | 本場設定的回合數上限（`nRound`）。主要觀測值為 `20`（18,034 筆）與 `6`（3,122 筆），少量為 `8`、`10`、`12`、`14`、`16`、`18`（另有極少數 `0`）。 |
+| `nType` | `int` | NULL | — | — | 房間/對局類型代碼（`nType`）。觀測值為 `0`（15,487 筆）與 `1`（5,981 筆）——來自房間開局參數的對局類型選項（非密碼旗標）。Schema 允許任意 `int`（可為 `NULL`）。 |
+| `nMode` | `int` | NULL | — | — | 房間遊戲模式代碼（`nMode`）。備份 21,468 筆全部為 `0`（預設團隊死鬥模式設定）。Schema 允許 `NULL`，無 CHECK 限制。 |
+| `nUser` | `int` | NULL | — | — | 記錄時房間內的玩家數（`nUser`）。非負人數（觀測 `0`–`24`；多數介於 `1`–`8` 人，如 `5` 人 6,367 筆、`2` 人 5,763 筆）。 |
+| `nMaxUser` | `int` | NULL | — | — | 房間人數上限設定（`nMaxUser`）。常見值為 `2`–`24` 的偶數（`24` 最多：9,662 筆，其次 `6`：4,275 筆、`20`：1,474 筆）；另有極少數異常值（如 `0`、`442`）來自異常狀態列。 |
+| `nMapID` | `int` | NULL | — | — | 地圖 ID（`nMapID`）。觀測值包含 `0`–`15` 與 `100`–`124` 區段（最常見 `4`：9,612 筆、`8`：6,524 筆、`108`：1,619 筆、`124`：849 筆、`104`：764 筆）。伺服器地圖表的地圖代號。 |
+| `nMission` | `int` | NULL | — | — | 任務/目標選項代碼（`nMission`）。備份 21,468 筆全部為 `0`（預設任務設定）。 |
+| `nMaxKill` | `int` | NULL | — | — | 擊殺數上限 / 目標分數設定（`nMaxKill`）。觀測值主要為 `20`（18,094 筆）與 `100`（1,634 筆），另有 `30`（300 筆）、`50`（176 筆）、`60`（137 筆）等（8 筆為 `0`）。 |
+| `nLimitLevel` | `int` | NULL | — | — | 房間最低等級/階級限制（`nLimitLevel`）。備份 21,468 筆全部為 `-1`（`-1` = 無等級限制）。 |
+
+### CheatCharLog
+
+反外掛違規日誌。由 `LobbySvr.exe`（透過 `HeatSvrLog` DSN）呼叫 `EXEC SetCheatCharLogSP` 寫入——呼叫鏈為 `0x4723`（`MSG_ID_CHEAT_REPORT_REQ`）處理函式 `FUN_0042cd3d` → 包裝函式 `FUN_0040eae1` → 預存程序。`nType` 存封包中的 `nReason`（`1` = 加速器——備份全部為此值；`6` = 外掛程式）。
+
+- **欄位數:** 8 | **2014 備份中的列數:** 40,907
+- **Schema 宣告的主鍵:** `nidx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`SetCheatCharLogSP`；含有其中部分程序 `EXEC` 字串的二進位檔：`LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 主鍵。自動遞增日誌列 ID（備份 40,907 筆）。 |
+| `nCharID` | `int` | NOT NULL | `0` | — | 被回報角色的數值 ID（`nCharID`，schema 預設 `0`）。由 `LobbySvr.exe` 從玩家結構 `+0x370` 傳入；未在房間內綁定角色時可能為 `-1`。 |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | 角色/帳號名稱字串（`nvarchar(50)`）。當玩家在房間內（LobbySvr `this + 0x2c0 != 0`）取角色名（`charObj + 0xd0`），否則取外掛回報封包（`0x4723`）中的 `chAccount` 欄位。 |
+| `nType` | `int` | NOT NULL | `0` | — | 外掛違規原因代碼——接收外掛回報封包 `0x4723`（`MSG_ID_CHEAT_REPORT_REQ`）的 `nReason`：<br />`1` = 加速器/速度外掛（`偵測到加速器`；備份 40,907 筆全部為 `1`）<br />`6` = 外掛程式（`使用外掛程式`，例如 client 掃到 `GameExpert.EXE` 或 `333.exe`）<br />其他非零整數：只要 `nReason != 0` 伺服器就記錄（例外：`nReason == 2` 且無 `chAccount` 時忽略）。Schema 預設 `0`。 |
+| `nRoomID` | `int` | NULL | `0` | — | 回報時所在的遊戲房間 ID（`nRoomID`）。取自玩家結構的房間 ID 欄位（`charObj + 0x2ac`，不在房間時為 `-1`）。備份觀測 `0`–`11`（`0` 最多：10,570 筆）。預設 `0`。 |
+| `nLobbyID` | `int` | NULL | `0` | — | 處理此回報的 LobbySvr 自身編號（`nLobbyID`）——取自 `this + 0x434`，即 `lobbysvr.ini` 的 `[LobbyServer] nLobbySvrID`（由 `FUN_0041adaf` 的 `GetPrivateProfileIntA` 證實）。觀測值 `0`（40,904 筆）與 `1`（3 筆）。 |
+| `tTime` | `smalldatetime` | NULL | `0` | — | 日誌時間（`tTime`，`smalldatetime`，預設 `0` 即 `1900-01-01`）。`SetCheatCharLogSP` 一定以 `GETDATE()` 寫入（proc INSERT 明確指定）。 |
+| `nResv` | `int` | NULL | `0` | — | 保留整數（`nResv`，預設 `0`）。`LobbySvr.exe` 寫死為常數 `0`（`FUN_0040eae1` 中的 `PUSH 0x0`）；備份 40,907 筆全為 `0`。 |
+
+### SelItemLog
+
+高價物品商店買賣稽核日誌。由 `LobbySvr.exe`（透過 `HeatSvrLog` DSN）呼叫 `EXEC SetItemLogSP` 寫入。**只有在三個條件同時成立時才記錄**（已在購買 `FUN_0041ef47` 與出售 `FUN_0041f268` 處理函式驗證）：交易成功、物品 `nPrice` **> `200,000`** 金幣（`0x30d40`）、以及 `lobbysvr.ini` `[LobbyServer]` 的 **`nLogStat` 非零**（存在物件偏移 `+0x438`，ini 未設定時預設 `0`；隨附 ini 設為 `nLogStat = 1`）。
+
+- **欄位數:** 6 | **2014 備份中的列數:** 20,846
+- **Schema 宣告的主鍵:** `nIdx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`SetItemLogSP`；含有其中部分程序 `EXEC` 字串的二進位檔：`LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 主鍵。自動遞增列 ID（備份 20,846 筆）。 |
+| `nCharID` | `int` | NULL | — | — | 買家/賣家角色的數值 ID（`nCharID`）。由 `LobbySvr.exe` 包裝函式 `FUN_0040e8a6` 從角色結構 `+0x370` 讀取。Schema 預設 `-1`。 |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | 買家/賣家的角色名稱（`chCharName`，`nvarchar(50)`）。由 LobbySvr 從角色結構名稱（`+0xd0`）轉換後透過 `SetItemLogSP` 寫入。 |
+| `nItemID` | `int` | NULL | `-1` | — | 買入或售出的物品 ID（`nItemID`，schema 預設 `-1`）。對應 `ItemBase.nID`。只記錄單價**大於** `200,000`（`> 0x30d40`）金幣的物品（且需開啟 `nLogStat`）。 |
+| `nResv` | `int` | NULL | `0` | — | 交易方向旗標（`nResv`，schema 預設 `0`）。已從 `LobbySvr.exe` 呼叫點與組合語言 push 指令驗證：<br />`1` = 商店**購買**（處理函式 `FUN_0041ef47` 傳入 `1`）<br />`0` = 商店**出售**（處理函式 `FUN_0041f268` 在 `0x41f4a8` 以 `PUSH 0x0` 傳入 `0`）<br />備份中 `1` 有 16,241 筆、`0` 有 4,605 筆。 |
+| `tTime` | `smalldatetime` | NULL | — | — | 交易時間（`tTime`，`smalldatetime`，預設 `0` 即 `1900-01-01`）。由 `SetItemLogSP` 的 INSERT 以 `GETDATE()` 寫入。 |
+
+### ClanGameLog
+
+公會戰結算日誌。由 `LobbySvr.exe`（透過 `HeatSvrLog` DSN）在處理 DoobicServer 的 `0x3023` `MSG_ID_GAME_SVR_CLAN_RESULT_REQ`（`Clan Result` 封包）時呼叫 `EXEC SetClanGameLog` 寫入。注意 DoobicServer 端 console 日誌順序（`WinClan, IsDeuce, NoMannerClan, HostMisComp...`）與網路封包／預存程序參數順序（`nGSID, nStat, nNoManner, nHostMC, nGuestMC, nHostKN, nGuestKN, nHostDN, nGuestDN, nDeuce, nWinClan`，兩個公會 ID 由 LobbySvr 提供）不同。
+
+- **欄位數:** 15 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** `idx`, `nGSID`, `nAlpaClanID`, `nBetaClanID`, `nStat`, `nNomaner`, `nHostMC`, `nGuestMC`, `nHostKN`, `nGuestKN`, `nHostDN`, `nGuestDN`, `nDeuce`, `nWinClan`, `tTime`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`SetClanGameLog`；含有其中部分程序 `EXEC` 字串的二進位檔：`LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 欄位。被包含在 15 欄的超寬複合主鍵中（`ClanGameLog` 所有欄位都在主鍵裡——schema 設計怪癖）。 |
+| `nGSID` | `int` | NOT NULL | `-1` | PK | 遊戲伺服器 ID / 房間伺服器編號（`nGSID`，預設 `-1`）。主辦該場公會戰的遊戲伺服器實例編號（對應 DoobicServer `ServerID` / `0x3023` Clan Result 封包的 `nGSID`）。 |
+| `nAlpaClanID` | `int` | NOT NULL | `-1` | PK | Alpha（地主/主隊方）公會 ID（`nAlpaClanID`，預設 `-1`，15 欄複合主鍵之一）。由 `SetClanGameLog` 的 `@nAlpaClanID` 傳入（欄名保留 `Alpa` 拼法）。 |
+| `nBetaClanID` | `int` | NOT NULL | `-1` | PK | Beta（客隊方）公會 ID（`nBetaClanID`，預設 `-1`，複合主鍵之一）。由 `SetClanGameLog` 的 `@nBetaClanID` 傳入。 |
+| `nStat` | `int` | NOT NULL | `0` | PK | 公會戰狀態旗標（`nStat`，預設 `0`）。由 DoobicServer 在傳送 `0x3023` 前計算：一般情況為 `1`，當 app 指令 8 的第一個輸入值為 `1` 或 `2` 時為 `0`（見 DoobicServer 分析文件）。 |
+| `nNomaner` | `int` | NOT NULL | `0` | PK | 無禮/犯規處罰旗標（表欄名 `nNomaner`，proc 參數 `@nNoManer`，預設 `0`）。接收 `0x3023` Clan Result 回報的 `NoMannerClan`（`nNoManner`）數值。 |
+| `nHostMC` | `int` | NOT NULL | `0` | PK | 主隊（Host）的 `MC` 數值（`nHostMC`，預設 `0`）——來自 `0x3023` 的 `HostMisComp`（任務完成/異常完成數值）。由 `SetClanGameLog` 原樣記錄。 |
+| `nGuestMC` | `int` | NOT NULL | `0` | PK | 客隊（Guest）的 `MC` 數值（`nGuestMC`，預設 `0`）——來自 `0x3023` 的 `GuestMisComp`。`nHostMC` 的客隊對應欄。 |
+| `nHostKN` | `int` | NOT NULL | `0` | PK | 主隊（Host）擊殺數（`nHostKN`，預設 `0`）——`0x3023` 的 `HostKill`（Host Kill Number）。 |
+| `nGuestKN` | `int` | NOT NULL | `0` | PK | 客隊（Guest）擊殺數（`nGuestKN`，預設 `0`）——`0x3023` 的 `GuestKill`。 |
+| `nHostDN` | `int` | NOT NULL | `0` | PK | 主隊（Host）死亡數（`nHostDN`，預設 `0`）——`0x3023` 的 `HostDeath`。 |
+| `nGuestDN` | `int` | NOT NULL | `0` | PK | 客隊（Guest）死亡數（`nGuestDN`，預設 `0`）——`0x3023` 的 `GuestDeath`。 |
+| `nDeuce` | `int` | NOT NULL | `0` | PK | 平分/和局旗標（`nDeuce`，預設 `0`）——接收 `0x3023` 的 `nIsDeuce`（日誌字串中的 `IsDeuce`）：`1` = 平手/deuce 局，`0` = 正常分出勝負。 |
+| `nWinClan` | `int` | NOT NULL | `0` | PK | 獲勝公會 ID（`nWinClan`，預設 `0`）——接收 `0x3023` 的 `nWinClan`（`WinClan`，獲勝公會的 ID）。 |
+| `tTime` | `smalldatetime` | NOT NULL | `0` | PK | 公會戰結算記錄時間（`tTime`，`smalldatetime`，預設 `0`）。由 `SetClanGameLog` 以 `GETDATE()` 寫入（該 proc INSERT 中唯一非參數的欄位）。備份中此表為 0 筆。 |
+
+#### 來自 DoobicServer 公會結算封包（`0x3023`）的欄位對照
+
+| `ClanGameLog` 欄位 | `SetClanGameLog` 參數 | 在 `0x3023` / DoobicServer 回報中的來源 | 含義 |
+| --- | --- | --- | --- |
+| `nAlpaClanID`, `nBetaClanID` | `@nAlpaClanID`, `@nBetaClanID` | 由 LobbySvr 補上（不在 `0x3023` 應用層封包中） | 雙方公會 ID（alpha/主隊與 beta/客隊）。 |
+| `nGSID` | `@nGSID` | `nGSID` | 主辦該場的遊戲伺服器 ID（`ServerID`）。 |
+| `nStat` | `@nStat` | 由 DoobicServer 計算的 `nStat`（預設 `1`，當輸入第 1 值為 `1`/`2` 時為 `0`） | 結算分支狀態旗標。 |
+| `nNomaner` | `@nNoManer` | `nNoManner` / `NoMannerClan` | 無禮/犯規處罰旗標。 |
+| `nHostMC` | `@nHostMC` | `nHostMC` (`HostMisComp` in log) | 主隊 MC（任務完成相關）數值。 |
+| `nGuestMC` | `@nGuestMC` | `nGuestMC` (`GuestMisComp` in log) | 客隊 MC 數值。 |
+| `nHostKN` | `@nHostKN` | `nHostKN` (`HostKill` in log) | 主隊擊殺數。 |
+| `nGuestKN` | `@nGuestKN` | `nGuestKN` (`GuestKill` in log) | 客隊擊殺數。 |
+| `nHostDN` | `@nHostDN` | `nHostDN` (`HostDeath` in log) | 主隊死亡數。 |
+| `nGuestDN` | `@nGuestDN` | `nGuestDN` (`GuestDeath` in log) | 客隊死亡數。 |
+| `nDeuce` | `@nDeuce` | `nDeuce` (`IsDeuce` in log) | 和局旗標（`1` = 平手/deuce）。 |
+| `nWinClan` | `@nWinClan` | `nWinClan` (`WinClan` in log) | 獲勝公會 ID。 |
+
+### GenItemLog
+
+隨機物品生成稽核日誌。由 `LobbySvr.exe`（透過 `HeatSvrLog` DSN）呼叫 `EXEC SetGenItemLog` 寫入。將 `@chRoomName` 寫入 `chCharName` 欄，並記錄 `nItemID`、`nMapID` 與 `tCreateTime`（`nCharID` 取預設 `-1`）。
+
+- **欄位數:** 6 | **2014 備份中的列數:** 0
+- **Schema 宣告的主鍵:** `nidx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`SetGenItemLog`；含有其中部分程序 `EXEC` 字串的二進位檔：`LobbySvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 主鍵。自動遞增列 ID（備份中 0 筆）。 |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | 名稱字串欄（`chCharName`，`nvarchar(50)`）。`SetGenItemLog` **將房間名稱參數 `@chRoomName` 寫入此欄**（`INSERT INTO GENITEMLOG(chCharName,...) VALUES(@chRoomName,...)`）——欄名雖叫 `chCharName`，實際存的是傳入的房間名（備份中此表為空）。 |
+| `nItemID` | `int` | NULL | — | — | 隨機生成物品的物品 ID（`nItemID`，允許 `NULL`）。掉落的物品 ID（`ItemBase.nID`）；由 `SetGenItemLog` 的 `@nItemID` 傳入。 |
+| `nMapID` | `int` | NULL | — | — | 生成該物品的地圖 ID（`nMapID`，允許 `NULL`）。由 `SetGenItemLog` 的 `@nMapID` 傳入（地圖編號與 `GenMapItem`/`GameRoomLog` 同體系）。 |
+| `tCreateTime` | `smalldatetime` | NULL | — | — | 物品生成時間（`tCreateTime`，`smalldatetime`，允許 `NULL`）。由 `SetGenItemLog` 設為 `GETDATE()`。 |
+| `nCharID` | `int` | NULL | `-1` | — | 角色 ID（`nCharID`，預設 `-1`）。`SetGenItemLog` 的 INSERT **未包含此欄**，因此保持預設 `-1`（`heatsvrlog.idxreset` 也只更新 `GameLog.nCharID`，不更新本表）。 |
+
+### TradeItemLog
+
+玩家對玩家直接交易稽核日誌（**在 `heatsvrlog` 中，不在 `heatsvr`**——`db.md` 只按二進位分組所以歸錯了資料庫）。由 **`LobbySvr.exe` 的 inline `insert into TradeItemLog(...)`** 透過 **`HeatSvrLog` DSN** 連線執行寫入（`LobbySvr.exe` 內有 `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` 字串）——它是本頁唯一用 inline SQL 而非預存程序寫入的日誌表。每方記錄最多 5 個物品格與金幣數量，加上雙方角色名稱與時間。
+
+- **欄位數:** 18 | **2014 備份中的列數:** 5,180
+- **Schema 宣告的主鍵:** `nidx`
+- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `LobbySvr.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+
+| 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 主鍵。自動遞增列 ID（備份中 5,180 筆交易記錄）。 |
+| `chCharNameA` | `nvarchar(50)` | NULL | — | — | 交易 **A 方**的角色名稱（`chCharNameA`，`nvarchar(50)`）。由 `LobbySvr.exe` 的 inline `insert into TradeItemLog(...)` 透過 `HeatSvrLog` DSN 連線寫入（因此表在 `heatsvrlog` 而非 `heatsvr`）。 |
+| `nItemID00A` | `int` | NULL | — | — | A 方的交易格 `0`（`nItemID0A`，`0`–`4` 共 5 個交易物品格）：A 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID01A` | `int` | NULL | — | — | A 方的交易格 `1`（`nItemID1A`，`0`–`4` 共 5 個交易物品格）：A 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID02A` | `int` | NULL | — | — | A 方的交易格 `2`（`nItemID2A`，`0`–`4` 共 5 個交易物品格）：A 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID03A` | `int` | NULL | — | — | A 方的交易格 `3`（`nItemID3A`，`0`–`4` 共 5 個交易物品格）：A 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID04A` | `int` | NULL | — | — | A 方的交易格 `4`（`nItemID4A`，`0`–`4` 共 5 個交易物品格）：A 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nMoneyA` | `int` | NULL | — | — | 交易 **A 方**提供的金幣數量（`nMoneyA`，`int`，允許 `NULL`）。A 方放入交易的金額（非負整數）。 |
+| `chCharNameB` | `nvarchar(50)` | NULL | — | — | 交易 **B 方**的角色名稱（`chCharNameB`，`nvarchar(50)`）。`chCharNameA` 的交易對象。 |
+| `nItemID00B` | `int` | NULL | — | — | B 方的交易格 `0`（`nItemID0B`，`0`–`4` 共 5 個交易物品格）：B 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID01B` | `int` | NULL | — | — | B 方的交易格 `1`（`nItemID1B`，`0`–`4` 共 5 個交易物品格）：B 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID02B` | `int` | NULL | — | — | B 方的交易格 `2`（`nItemID2B`，`0`–`4` 共 5 個交易物品格）：B 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID03B` | `int` | NULL | — | — | B 方的交易格 `3`（`nItemID3B`，`0`–`4` 共 5 個交易物品格）：B 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nItemID04B` | `int` | NULL | — | — | B 方的交易格 `4`（`nItemID4B`，`0`–`4` 共 5 個交易物品格）：B 方在本筆交易中放入的物品 ID（`ItemBase.nID`），`-1` = 此格未放物品（物品空格哨兵值）。Schema 允許 `NULL`（無欄位預設值；由程式寫入 `-1` 或物品 ID）。 |
+| `nMoneyB` | `int` | NULL | — | — | 交易 **B 方**提供的金幣數量（`nMoneyB`，`int`，允許 `NULL`）。B 方放入交易的金額。 |
+| `tCreateTime` | `smalldatetime` | NULL | — | — | 交易完成時間（`tCreateTime`，`smalldatetime`，允許 `NULL`）。寫入交易記錄的時間。 |
+| `nCharIDA` | `int` | NULL | `-1` | — | A 方角色數值 ID（`nCharIDA`，預設 `-1`）。後期加入的欄位；若 LobbySvr inline INSERT 未指定此欄則保留預設 `-1`。 |
+| `nCharIDB` | `int` | NULL | `-1` | — | B 方角色數值 ID（`nCharIDB`，預設 `-1`）。說明同 `nCharIDA`。 |
+
+全部 7 個日誌預存程序（含 `heatsvrlog.idxreset`）說明請見 [預存程序](/zh/database/stored-procedures) 頁。

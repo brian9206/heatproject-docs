@@ -1,0 +1,222 @@
+---
+title: "heatsvrlog Tables"
+description: "`heatsvrlog` log database: all 7 tables with complete column types and possible values."
+---
+
+<Callout type="warn" title="Version note">
+
+This section is based on the 1.6 server side leaked in 2004 (1.6-based analysis). Column definitions and row data come from restoring the SQL Server 2014 backups in `db/*_2014.bak` of a 1.6 deployment and scripting them out, cross-checked against the 1.6 server binaries via REA. 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
+
+</Callout>
+
+`heatsvrlog` is the audit/log database holding **7 user tables** (plus `dtproperties`) and **7 game stored procedures**. All table definitions below come from restoring `db/heatsvrlog_2014.bak`.
+
+**How records get into `heatsvrlog` (verified from binaries):**
+- `LobbySvr.exe` contains two SQL Server DSN strings in its binary: `DSN=HeatSvr;UID=HeatSvr;PWD=%s` (main `heatsvr` database) and `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` (**log `heatsvrlog` database**).
+- Six of the seven log tables are written through the six `EXEC ...` log procedures executed by `LobbySvr.exe` against that `HeatSvrLog` connection (`SetGameLog`, `GetIdxOfGame`, `SetItemLogSP`, `SetCheatCharLogSP`, `SetGenItemLog`, `SetClanGameLog` — all seven log procs including `idxreset` are defined inside `heatsvrlog`!). The seventh table, `TradeItemLog`, is written by `LobbySvr.exe` **inline `insert into TradeItemLog(...)`** over `HeatSvrLog`.
+- `LogSvr.exe` also links `ODBC32.dll` and contains both `DSN=HeatSvrLog` and `DSN=HeatSvr` connection strings (and LobbySvr forwards log reports over TCP 20001 to LogSvr per network analysis), but `LogSvr.exe` itself contains **no inline log-table SQL string literals** — the concrete SQL strings and log `EXEC` strings in `LobbySvr.exe` are what map cleanly to the tables and procs below.
+- `DoobicServer.exe`, `server.dll` and `CShell.dll` contain **no SQL** — they send game/clan/exp reports to `LobbySvr.exe` (`0x3010`/`0x301f`/`0x3022`/`0x3023` family), and `LobbySvr.exe` persists them into `heatsvrlog`.
+
+For full parameter lists and proc-body details of the log procedures, see the `heatsvrlog` section of the [Stored Procedures](/en/database/stored-procedures) page.
+
+## How Each Log Table Is Written
+
+| Table | Written via | Writer binary & DSN | Notes |
+| --- | --- | --- | --- |
+| `GameLog` | `SetGameLog` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | Every character match result at game end (281,980 rows in backup). |
+| `GameRoomLog` | `GetIdxOfGame` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | Room session start; proc returns constant `1`, not row `nIdx`. |
+| `CheatCharLog` | `SetCheatCharLogSP` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | Client cheat report packet `0x4723` (`nReason` → `nType`); `nResv` hardcoded `0`. |
+| `SelItemLog` | `SetItemLogSP` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | Only when buy/sell succeeds, `nPrice > 200,000` and `nLogStat != 0`; `nResv` = `1` buy / `0` sell. |
+| `ClanGameLog` | `SetClanGameLog` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | From DoobicServer clan-result packet `0x3023`; 0 rows in backup. |
+| `GenItemLog` | `SetGenItemLog` (`EXEC`) | `LobbySvr.exe` (`HeatSvrLog` DSN) | Writes `@chRoomName` into `chCharName`; `nCharID` stays default `-1`; 0 rows in backup. |
+| `TradeItemLog` | Inline `insert into TradeItemLog(...)` | `LobbySvr.exe` (`HeatSvrLog` DSN) | Player-to-player direct trades; 5,180 rows in backup. |
+
+## Log Table Column Definitions
+
+### GameLog
+
+Per-character match result log (largest table in the backups). Written by `EXEC SetGameLog` called by **`LobbySvr.exe` over its `HeatSvrLog` DSN connection** (`DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` string in binary). Holds per-match room/game/team IDs, EXP/money/kill/death/win/loss values and combat stats (headshots, first kills/deaths, double/multi/unbelievable kills, bomb plant/defuse, suicides, team kills, play time and `nPlayAlive` flag).
+
+- **Columns:** 25 | **Rows in 2014 backup:** 281,980
+- **Declared primary key:** `nidx`
+- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `SetGameLog`, `idxreset`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int` auto-increment surrogate primary key. Uniquely identifies each row in this table. |
+| `chCharName` | `nvarchar(50)` | NOT NULL | — | — | Character name of player in this match log (`chCharName`, `nvarchar(50)`, `NOT NULL`). Passed to `SetGameLog` as `@chCharName` (from `0x3022`/game result reports). Also used by `heatsvrlog.idxreset` to match rows and backfill `nCharID`. |
+| `tTime` | `smalldatetime` | NULL | — | — | Log record timestamp (`tTime`, `smalldatetime`, nullable). Set to `GETDATE()` in `SetGameLog` INSERT when match result is logged. |
+| `nRoomID` | `int` | NULL | — | — | Room / game-server instance ID (`nRoomID`). Observed `0`–`11` in backup (`0` most frequent: 74,334 rows, then `1`: 57,575, `2`: 51,083). Corresponds to the room played in. |
+| `nGameIdx` | `int` | NULL | — | — | Game session index within the room (`nGameIdx`). Observed `0`–`32,765` (increments per game played on that room instance; passed to `SetGameLog` as `@nGameIdx`). |
+| `nTeam` | `int` | NULL | — | — | Player's team assignment in the match (`nTeam`). Observed `1` (143,659 rows) and `2` (138,321 rows) — the two opposing teams (team 1 / team 2; matches nation/team numbers 1 and 2). |
+| `nGetExp` | `int` | NULL | — | — | Experience points earned in this match (`nGetExp`). Non-negative int (observed `0` to `21,161` per match); added to `CharMain.nExp` via `UpdateCharMainExp`. |
+| `nGetMoney` | `int` | NULL | — | — | Money/gold earned in this match (`nGetMoney`). Non-negative int earned from match play; credited to character `nMoney`. |
+| `nGetKill` | `int` | NULL | — | — | Kills scored by player in this match (`nGetKill`). Non-negative integer (observed `0`–`100` per match). |
+| `nGetDead` | `int` | NULL | — | — | Deaths of player in this match (`nGetDead`). Non-negative integer count of deaths during the match. |
+| `nGetWin` | `int` | NULL | — | — | Win count from this match report (`nGetWin`). Values `0`–`20` observed (round/match win tally reported for the game — `0` in 66,506 rows, `1` in 34,321 rows, up to `20`). Not just `0`/`1` boolean. |
+| `nGetLose` | `int` | NULL | — | — | Loss count from this match report (`nGetLose`). Values `0`–`20` observed (companion to `nGetWin`). |
+| `nCharID` | `int` | NULL | — | — | Player's numeric character ID (`nCharID`, `int`, nullable). Inserted by `SetGameLog` (`@nCharID`) and repaired by `heatsvrlog.idxreset` (which loops `nCharID` values from `heatsvr.dbo.charmain` and updates `GameLog.nCharID` matching `chcharname`). |
+| `nHeadShot` | `int` | NULL | — | — | Headshot kills (`nHeadShot`). On character/rank tables: cumulative count from `UpdateRank` (`0x3022`); on `heatsvrlog.GameLog`: per-match count (observed non-negative integers). |
+| `nFirstKill` | `int` | NULL | — | — | First-kill count (`nFirstKill`, first kill of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed per match). |
+| `nFirstDead` | `int` | NULL | — | — | First-death count (`nFirstDead`, first death of a round). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nDoubleKill` | `int` | NULL | — | — | Double-kill count (`nDoubleKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`22` observed). |
+| `nMultiKill` | `int` | NULL | — | — | Multi-kill count (`nMultiKill`). Cumulative on character tables; per-match on `GameLog` (`0`–`20` observed). |
+| `nUnbelievable` | `int` | NULL | — | — | "Unbelievable" streak count (`nUnbelievable`). Mostly `0` or positive integers (`0`–`29` observed); `-1` also appears in 2,743 `CharMain` rows (legacy sentinel). |
+| `nBombPlant` | `int` | NULL | — | — | Bomb-plant count (`nBombPlant`). Mostly `0` or positive integers (`0`–`8` observed); `-1` also appears in 2,751 `CharMain` rows (legacy sentinel). |
+| `nBombDefused` | `int` | NULL | — | — | Bomb-defuse count (`nBombDefused`). Non-negative integer (`0`–`19` cumulative on characters, `0`–`4` per match in `GameLog`). |
+| `nSuicide` | `int` | NULL | — | — | Suicide count (`nSuicide`). Non-negative integer (`0`–`19` cumulative observed, `0`–`11` per match in `GameLog`). |
+| `nTeamKill` | `int` | NULL | — | — | Team-kill count (`nTeamKill`). Non-negative integer (`0`–`13` cumulative observed). |
+| `tGameTime` | `int` | NULL | — | — | Play duration counter for this match record (`tGameTime`). Observed `0`–`222` (average `11` — minutes per match scale). |
+| `nPlayAlive` | `int` | NULL | — | — | Survival state flag for this game log row (`nPlayAlive`): `0` (262,342 rows) or `1` (19,638 rows). Flag form here (unlike cumulative character counters). |
+
+### GameRoomLog
+
+Game-room session start log. Written by `EXEC GetIdxOfGame` called by `LobbySvr.exe` via its `HeatSvrLog` DSN. Records room name, start timestamp, room ID and room launch configuration (rounds, type, mode, current/max users, map ID, mission, max kill target, level limit).
+
+- **Columns:** 13 | **Rows in 2014 backup:** 21,468
+- **Declared primary key:** `nIdx`
+- **Non-PK indexes (non-unique):** `IX_GameRoomLog` (`nIdx`, `tStartTime`, `nRoomID`)
+- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `GetIdxOfGame`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` PK. Room-log row ID. Note `GetIdxOfGame` **does not** return this `nIdx` — it ends with `SELECT @bCount = 1` (returns `1` when insert succeeded, default column of result). |
+| `chRoomName` | `nvarchar(50)` | NULL | — | — | Game room name string (`chRoomName`, `nvarchar(50)`, nullable). Passed to `GetIdxOfGame` as `@chRoomName` and logged at room start. |
+| `tStartTime` | `smalldatetime` | NULL | — | — | Room match start timestamp (`tStartTime`, `smalldatetime`, nullable). Set to `GETDATE()` inside `GetIdxOfGame` at insert time. |
+| `nRoomID` | `int` | NULL | — | — | Game server / room ID (`nRoomID`, int). Observed `0`–`11` in backup (room instance number; linked to `GameLog.nRoomID` and `LaunchSvr` game-server ID `nGSID` space). Indexed in `IX_GameRoomLog`. |
+| `nRound` | `int` | NULL | — | — | Configured round count for the match (`nRound`). Observed mostly `20` (18,034 rows) and `6` (3,122 rows), with smaller numbers of `8`, `10`, `12`, `14`, `16`, `18` (and a few `0` rows). |
+| `nType` | `int` | NULL | — | — | Room/game type code (`nType`). Observed values `0` (15,487 rows) and `1` (5,981 rows) — match type option recorded from room launch parameters (not the password/open flag; correlated with map/room presets). Any `int` allowed by schema (nullable). |
+| `nMode` | `int` | NULL | — | — | Room game-mode code (`nMode`). `0` on all 21,468 rows in backup (default team deathmatch mode setting). Schema nullable `int` without CHECK constraint. |
+| `nUser` | `int` | NULL | — | — | Player count in the room when logged (`nUser`). Non-negative count (observed `0`–`24`; most rows `1`–`8` players, e.g. `5` in 6,367 rows, `2` in 5,763 rows). |
+| `nMaxUser` | `int` | NULL | — | — | Room maximum player limit (`nMaxUser`). Typical values even numbers `2`–`24` (`24` most common: 9,662 rows, then `6`: 4,275, `20`: 1,474); a handful of anomalous rows (`0`, `442`) also exist from unclean shutdown/startup state. |
+| `nMapID` | `int` | NULL | — | — | Map ID (`nMapID`). Observed map numbers `0`–`15` and `100`–`124` (e.g. `4` most common: 9,612 rows; `8`: 6,524; `108`: 1,619; `124`: 849; `104`: 764). Map identifier from server map table. |
+| `nMission` | `int` | NULL | — | — | Mission/objective option code (`nMission`). `0` on all 21,468 rows in backup (default mission setting). |
+| `nMaxKill` | `int` | NULL | — | — | Kill limit / target score (`nMaxKill`). Observed values mostly `20` (18,094 rows) and `100` (1,634 rows), with others such as `30` (300), `50` (176), `60` (137), `21`, `12`, `90`, `80` (`0` in 8 rows). |
+| `nLimitLevel` | `int` | NULL | — | — | Room minimum level/rank restriction (`nLimitLevel`). `-1` on all 21,468 rows in backup (`-1` = no level restriction). |
+
+### CheatCharLog
+
+Anti-cheat violation log. Written by `EXEC SetCheatCharLogSP` from `LobbySvr.exe` (`HeatSvrLog` DSN) via wrapper `FUN_0040eae1` called from `0x4723` (`MSG_ID_CHEAT_REPORT_REQ`) handler `FUN_0042cd3d`. `nType` holds packet `nReason` (`1` = speed hack — all rows in backup; `6` = cheat program).
+
+- **Columns:** 8 | **Rows in 2014 backup:** 40,907
+- **Declared primary key:** `nidx`
+- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `SetCheatCharLogSP`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` PK. Auto-increment log row ID (40,907 rows in backup). |
+| `nCharID` | `int` | NOT NULL | `0` | — | Suspect character's numeric ID (`nCharID`, default `0` in schema). Passed by `LobbySvr.exe` from player struct `+0x370`; `-1` possible when not bound to an in-room character (procedure receives int). |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | Character/account name string (`nvarchar(50)`). Set from `charObj + 0xd0` when reporter/player is in a room (`LobbySvr` `this + 0x2c0 != 0`), otherwise from the `chAccount` field of the cheat-report packet (`0x4723`). |
+| `nType` | `int` | NOT NULL | `0` | — | Cheat violation reason code — receives the `nReason` value from cheat-report packet `0x4723` (`MSG_ID_CHEAT_REPORT_REQ`):<br />`1` = speed hack / accelerator detected (`偵測到加速器`; all 40,907 rows in backup are `1`)<br />`6` = cheat program detected (`使用外掛程式`, e.g. client scan finds `GameExpert.EXE` or `333.exe`)<br />Other non-zero ints: server logs any `nReason != 0` (except `nReason == 2` with no `chAccount` which is ignored). Default `0` in schema. |
+| `nRoomID` | `int` | NULL | `0` | — | Game room ID where the session was playing (`nRoomID`). Taken from player struct room ID field (`charObj + 0x2ac`, or `-1` if not in a room). Observed `0`–`11` in backup (0 most common: 10,570 rows). Default `0`. |
+| `nLobbyID` | `int` | NULL | `0` | — | Lobby server ID of the handling LobbySvr (`nLobbyID`) — taken from `this + 0x434`, which is `lobbysvr.ini` `[LobbyServer] nLobbySvrID` (verified `GetPrivateProfileIntA` in `FUN_0041adaf`). Observed `0` (40,904 rows) and `1` (3 rows). |
+| `tTime` | `smalldatetime` | NULL | `0` | — | Log timestamp (`tTime`, `smalldatetime`, default `0` = `1900-01-01`). Always set to `GETDATE()` by `SetCheatCharLogSP` (explicit in proc INSERT). |
+| `nResv` | `int` | NULL | `0` | — | Reserved integer (`nResv`, default `0`). Hardcoded to constant `0` by `LobbySvr.exe` (`PUSH 0x0` in `FUN_0040eae1` wrapper); `0` on all 40,907 rows in backup. |
+
+### SelItemLog
+
+High-value shop buy/sell audit log. Written by `EXEC SetItemLogSP` from `LobbySvr.exe` (`HeatSvrLog` DSN). **Only logged when all three conditions hold** (verified in `FUN_0041ef47` buy and `FUN_0041f268` sell): purchase or sell succeeds, item `nPrice` **> `200,000`** gold (`0x30d40`), and `lobbysvr.ini` `[LobbyServer]` **`nLogStat`** is non-zero (stored at lobby object `+0x438`, default `0` if missing in ini; shipped ini sets `nLogStat = 1`).
+
+- **Columns:** 6 | **Rows in 2014 backup:** 20,846
+- **Declared primary key:** `nIdx`
+- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `SetItemLogSP`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` PK. Auto-increment row ID (20,846 rows in backup). |
+| `nCharID` | `int` | NULL | — | — | Character numeric ID of buyer/seller (`nCharID`). Read from character struct `+0x370` by `LobbySvr.exe` wrapper `FUN_0040e8a6`. Default `-1` in schema. |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | Character name of buyer/seller (`chCharName`, `nvarchar(50)`). Converted from char struct name (`+0xd0`) by LobbySvr and inserted via `SetItemLogSP`. |
+| `nItemID` | `int` | NULL | `-1` | — | Item ID bought or sold (`nItemID`, default `-1` in schema). References `ItemBase.nID`. Only logged for items with `ItemBase.nPrice` strictly greater than `200,000` (`> 0x30d40`) gold and when `nLogStat` is enabled. |
+| `nResv` | `int` | NULL | `0` | — | Transaction direction flag (`nResv`, default `0` in schema). Verified from `LobbySvr.exe` call sites and assembly pushes:<br />`1` = shop **buy/purchase** (handler `FUN_0041ef47` passes `1`)<br />`0` = shop **sell** (handler `FUN_0041f268` passes literal `0` via `PUSH 0x0` at `0x41f4a8`)<br />Backup: `1` = 16,241 rows, `0` = 4,605 rows. |
+| `tTime` | `smalldatetime` | NULL | — | — | Transaction timestamp (`tTime`, `smalldatetime`, default `0` = `1900-01-01`). Always set to `GETDATE()` by `SetItemLogSP` INSERT. |
+
+### ClanGameLog
+
+Clan-match result log. Written by `EXEC SetClanGameLog` called from `LobbySvr.exe` (`HeatSvrLog` DSN) when processing DoobicServer's `0x3023` `MSG_ID_GAME_SVR_CLAN_RESULT_REQ` (`Clan Result` packet — see `DOOBIC_SERVER_ANALYZE_RESULT.md`). Note DoobicServer's app-command log text order (`WinClan, IsDeuce, NoMannerClan, HostMisComp, ...`) differs from network packet / proc parameter order (`nGSID, nStat, nNoManner, nHostMC, nGuestMC, nHostKN, nGuestKN, nHostDN, nGuestDN, nDeuce, nWinClan`, with clan IDs supplied by LobbySvr).
+
+- **Columns:** 15 | **Rows in 2014 backup:** 0
+- **Declared primary key:** `idx`, `nGSID`, `nAlpaClanID`, `nBetaClanID`, `nStat`, `nNomaner`, `nHostMC`, `nGuestMC`, `nHostKN`, `nGuestKN`, `nHostDN`, `nGuestDN`, `nDeuce`, `nWinClan`, `tTime`
+- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `SetClanGameLog`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` column. Included in the wide 15-column composite PK (every column of `ClanGameLog` is in the PK — schema quirk). |
+| `nGSID` | `int` | NOT NULL | `-1` | PK | Game server ID / room server number (`nGSID`, default `-1`). Server instance that hosted the clan match (matches DoobicServer `ServerID`/`nGSID` in `0x3023` Clan Result packet). |
+| `nAlpaClanID` | `int` | NOT NULL | `-1` | PK | Alpha (host side) clan ID (`nAlpaClanID`, default `-1`, part of 15-col composite PK). Passed to `SetClanGameLog` as `@nAlpaClanID`. (`Alpa` spelling kept in column name.) |
+| `nBetaClanID` | `int` | NOT NULL | `-1` | PK | Beta (guest side) clan ID (`nBetaClanID`, default `-1`, part of composite PK). Passed as `@nBetaClanID` to `SetClanGameLog`. |
+| `nStat` | `int` | NOT NULL | `0` | PK | Clan match status flag (`nStat`, default `0`). Computed by DoobicServer before sending `0x3023`: `1` normally, or `0` when the first input value of app command 8 is `1` or `2` (verified in `DOOBIC_SERVER_ANALYZE_RESULT.md` / DoobicServer handler). |
+| `nNomaner` | `int` | NOT NULL | `0` | PK | No-manner penalty flag (`nNomaner` in table, `@nNoManer` in proc, default `0`). Receives `NoMannerClan` / `nNoManner` value from `0x3023` Clan Result report (flag indicating bad-manner/disqualification penalty). |
+| `nHostMC` | `int` | NOT NULL | `0` | PK | Host side `MC` value (`nHostMC`, default `0`) — `HostMisComp` (host mission completion / mis-completion value from `0x3023` `HostMisComp`). Logged verbatim by `SetClanGameLog`. |
+| `nGuestMC` | `int` | NOT NULL | `0` | PK | Guest side `MC` value (`nGuestMC`, default `0`) — `GuestMisComp` from `0x3023`. Counterpart of `nHostMC` for the guest clan. |
+| `nHostKN` | `int` | NOT NULL | `0` | PK | Host clan kills (`nHostKN`, default `0`) — `HostKill` from `0x3023` Clan Result (`HostKN` = host kill number). |
+| `nGuestKN` | `int` | NOT NULL | `0` | PK | Guest clan kills (`nGuestKN`, default `0`) — `GuestKill` from `0x3023` Clan Result. |
+| `nHostDN` | `int` | NOT NULL | `0` | PK | Host clan deaths (`nHostDN`, default `0`) — `HostDeath` from `0x3023` Clan Result. |
+| `nGuestDN` | `int` | NOT NULL | `0` | PK | Guest clan deaths (`nGuestDN`, default `0`) — `GuestDeath` from `0x3023` Clan Result. |
+| `nDeuce` | `int` | NOT NULL | `0` | PK | Deuce / draw flag (`nDeuce`, default `0`) — receives `nIsDeuce` from `0x3023` (`IsDeuce` in `Clan Result` log string): `1` = deuce/draw match, `0` = normal decisive result. |
+| `nWinClan` | `int` | NOT NULL | `0` | PK | Winning clan ID (`nWinClan`, default `0`) — receives `nWinClan` (`WinClan`) from `0x3023` (`0` or clan ID indicating winner clan). |
+| `tTime` | `smalldatetime` | NOT NULL | `0` | PK | Clan match result log timestamp (`tTime`, `smalldatetime`, default `0`). Set to `GETDATE()` by `SetClanGameLog` INSERT (only column in proc INSERT that isn't a parameter). Table has 0 rows in backup. |
+
+#### Field mapping from DoobicServer clan report (`0x3023`)
+
+| `ClanGameLog` column | `SetClanGameLog` param | Source in `0x3023` / DoobicServer report | Meaning |
+| --- | --- | --- | --- |
+| `nAlpaClanID`, `nBetaClanID` | `@nAlpaClanID`, `@nBetaClanID` | Added by LobbySvr (not in `0x3023` app packet) | Clan IDs of the two sides (alpha/host and beta/guest). |
+| `nGSID` | `@nGSID` | `nGSID` | Game server ID (`ServerID`) hosting the match. |
+| `nStat` | `@nStat` | `nStat` computed by DoobicServer (`1` default, `0` when input arg 1 is `1`/`2`) | Result branch status flag. |
+| `nNomaner` | `@nNoManer` | `nNoManner` / `NoMannerClan` | Bad-manner / penalty flag. |
+| `nHostMC` | `@nHostMC` | `nHostMC` (`HostMisComp` in log) | Host mission completion / MC value. |
+| `nGuestMC` | `@nGuestMC` | `nGuestMC` (`GuestMisComp` in log) | Guest MC value. |
+| `nHostKN` | `@nHostKN` | `nHostKN` (`HostKill` in log) | Host kills. |
+| `nGuestKN` | `@nGuestKN` | `nGuestKN` (`GuestKill` in log) | Guest kills. |
+| `nHostDN` | `@nHostDN` | `nHostDN` (`HostDeath` in log) | Host deaths. |
+| `nGuestDN` | `@nGuestDN` | `nGuestDN` (`GuestDeath` in log) | Guest deaths. |
+| `nDeuce` | `@nDeuce` | `nDeuce` (`IsDeuce` in log) | Draw/deuce flag (`1` = deuce/draw). |
+| `nWinClan` | `@nWinClan` | `nWinClan` (`WinClan` in log) | Winning clan ID. |
+
+### GenItemLog
+
+Random item-generation audit log. Written by `EXEC SetGenItemLog` called by `LobbySvr.exe` (`HeatSvrLog` DSN). Writes `@chRoomName` into `chCharName` column, records `nItemID`, `nMapID` and `tCreateTime` (`nCharID` defaults to `-1`).
+
+- **Columns:** 6 | **Rows in 2014 backup:** 0
+- **Declared primary key:** `nidx`
+- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `SetGenItemLog`; binaries containing `EXEC` strings for one or more of those procs: `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` PK. Auto-increment row ID (table has 0 rows in backup). |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | Name string column (`chCharName`, `nvarchar(50)`). **Written from `@chRoomName` (room name parameter)** by `SetGenItemLog` (`INSERT INTO GENITEMLOG(chCharName,...) VALUES(@chRoomName,...)`), despite the column name — so it stores the room name passed to the proc. (Table empty in backup.) |
+| `nItemID` | `int` | NULL | — | — | Generated item ID (`nItemID`, nullable). Item ID of the random/generated drop (`ItemBase.nID`); passed to `SetGenItemLog` as `@nItemID`. |
+| `nMapID` | `int` | NULL | — | — | Map ID where item was generated (`nMapID`, nullable). Passed to `SetGenItemLog` as `@nMapID` (map numbering as in `GenMapItem`/`GameRoomLog`). |
+| `tCreateTime` | `smalldatetime` | NULL | — | — | Item-generation timestamp (`tCreateTime`, `smalldatetime`, nullable). Set to `GETDATE()` by `SetGenItemLog`. |
+| `nCharID` | `int` | NULL | `-1` | — | Character ID (`nCharID`, default `-1` in schema). `NOT` populated by `SetGenItemLog` INSERT (column omitted in proc INSERT), so it stays at default `-1` unless updated elsewhere (`idxreset` in `heatsvrlog` only updates `GameLog.nCharID`, not this table). |
+
+### TradeItemLog
+
+Player-to-player direct trade audit log (**in `heatsvrlog`, not `heatsvr`** — `db.md` grouped it by binary and put it under `heatsvr`). Written by **`LobbySvr.exe` inline `insert into TradeItemLog(...)`** executed over its **`HeatSvrLog` DSN** connection (`DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` in `LobbySvr.exe`) — the only log table here written by inline SQL rather than a proc. Records up to 5 item slots and gold amount per side plus character names and timestamp.
+
+- **Columns:** 18 | **Rows in 2014 backup:** 5,180
+- **Declared primary key:** `nidx`
+- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+
+| Column | Type | Null | Default | Key | Possible values & explanation |
+| --- | --- | --- | --- | --- | --- |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` PK. Auto-increment row ID (5,180 trade rows in backup). |
+| `chCharNameA` | `nvarchar(50)` | NULL | — | — | Character name of side **A** in the trade (`chCharNameA`, `nvarchar(50)`). Written by `LobbySvr.exe` inline `insert into TradeItemLog(...)` over its `HeatSvrLog` DSN connection (so this table lives in `heatsvrlog`, not `heatsvr`). |
+| `nItemID00A` | `int` | NULL | — | — | Trade slot `0` of `0` (`nItemID0A`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **A** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID01A` | `int` | NULL | — | — | Trade slot `1` of `1` (`nItemID1A`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **A** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID02A` | `int` | NULL | — | — | Trade slot `2` of `2` (`nItemID2A`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **A** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID03A` | `int` | NULL | — | — | Trade slot `3` of `3` (`nItemID3A`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **A** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID04A` | `int` | NULL | — | — | Trade slot `4` of `4` (`nItemID4A`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **A** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nMoneyA` | `int` | NULL | — | — | Gold amount offered by side **A** (`nMoneyA`, `int`, nullable). Non-negative gold amount included in side A's side of the trade (`-1` also used in trade slots for empty). |
+| `chCharNameB` | `nvarchar(50)` | NULL | — | — | Character name of side **B** in the trade (`chCharNameB`, `nvarchar(50)`). Counterparty to `chCharNameA`. |
+| `nItemID00B` | `int` | NULL | — | — | Trade slot `0` of `0` (`nItemID0B`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **B** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID01B` | `int` | NULL | — | — | Trade slot `1` of `1` (`nItemID1B`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **B** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID02B` | `int` | NULL | — | — | Trade slot `2` of `2` (`nItemID2B`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **B** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID03B` | `int` | NULL | — | — | Trade slot `3` of `3` (`nItemID3B`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **B** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nItemID04B` | `int` | NULL | — | — | Trade slot `4` of `4` (`nItemID4B`, `0`–`4` — 5 trade item slots per side): item ID (`ItemBase.nID`) offered by side **B** in this trade, or `-1` when this slot is unused (item empty sentinel). Nullable in schema (no column default; application writes `-1` or item ID). |
+| `nMoneyB` | `int` | NULL | — | — | Gold amount offered by side **B** (`nMoneyB`, `int`, nullable). Non-negative gold amount included by side B. |
+| `tCreateTime` | `smalldatetime` | NULL | — | — | Trade completion timestamp (`tCreateTime`, `smalldatetime`, nullable). Time the trade record was inserted. |
+| `nCharIDA` | `int` | NULL | `-1` | — | Side A character ID (`nCharIDA`, default `-1` in schema). Added in later schema revision; check LobbySvr inline insert column list (original insert omits `nCharIDA`/`nCharIDB` so they default to `-1` if not supplied). |
+| `nCharIDB` | `int` | NULL | `-1` | — | Side B character ID (`nCharIDB`, default `-1` in schema). Same note as `nCharIDA`. |
+
+All 7 log stored procedures (plus `heatsvrlog.idxreset`) are documented on the [Stored Procedures](/en/database/stored-procedures) page.
