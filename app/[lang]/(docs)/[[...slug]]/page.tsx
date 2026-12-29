@@ -14,15 +14,13 @@ import { source } from '@/lib/source';
 import { withBasePath } from '@/lib/base-path';
 import { getPageImageUrl } from '@/lib/shared';
 
-export default async function Page(props: PageProps<'/[[...slug]]'>) {
+export default async function Page(props: PageProps<'/[lang]/[[...slug]]'>) {
   const params = await props.params;
-  const page = source.getPage(params.slug);
+  const page = source.getPage(params.slug, params.lang);
   if (!page) notFound();
 
   const { body: MDX, toc } = await page.data.load();
-  const markdownUrl = withBasePath(
-    page.url === '/' ? '/llms.mdx/index.md' : `/llms.mdx${page.url}.md`,
-  );
+  const markdownUrl = withBasePath(`/llms.mdx${page.url}.md`);
 
   return (
     <DocsPage toc={toc} full={page.data.full}>
@@ -48,9 +46,11 @@ export async function generateStaticParams() {
   return source.generateParams();
 }
 
-export async function generateMetadata(props: PageProps<'/[[...slug]]'>): Promise<Metadata> {
+export async function generateMetadata(
+  props: PageProps<'/[lang]/[[...slug]]'>,
+): Promise<Metadata> {
   const params = await props.params;
-  const page = source.getPage(params.slug);
+  const page = source.getPage(params.slug, params.lang);
   if (!page) notFound();
 
   return {

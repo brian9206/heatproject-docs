@@ -3,6 +3,7 @@ import { docsRoute } from './shared';
 import { withBasePath } from './base-path';
 import { defineDocs } from 'fumadocs-mdx/macro';
 import { metaSchema, pageSchema } from 'fumadocs-core/source/schema';
+import { i18n } from './i18n';
 
 const docs = defineDocs({
   dir: 'content/docs',
@@ -17,6 +18,7 @@ const docs = defineDocs({
 // See https://fumadocs.dev/docs/headless/source-api for more info
 export const source = loader(docs.toFumadocsSource(), {
   baseUrl: docsRoute,
+  i18n,
 });
 
 export const docsLlms = llms(source, {

@@ -11,11 +11,13 @@ import {
   SearchDialogOverlay,
 } from 'fumadocs-ui/components/dialog/search';
 import type { SharedProps } from 'fumadocs-ui/contexts/search';
+import { useI18n } from 'fumadocs-ui/contexts/i18n';
 import { useStaticSearch } from 'fumadocs-core/search/client';
 import { withBasePath } from '@/lib/base-path';
 
 export default function DefaultSearchDialog(props: SharedProps) {
-  const search = useStaticSearch({ from: withBasePath('/api/search') });
+  const { locale } = useI18n();
+  const search = useStaticSearch({ from: withBasePath('/api/search'), locale });
 
   return (
     <SearchDialog {...search} {...props}>

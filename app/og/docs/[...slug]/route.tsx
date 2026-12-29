@@ -1,19 +1,20 @@
 import { notFound } from 'next/navigation';
 import { generateOGImage } from 'fumadocs-ui/og';
 import { source } from '@/lib/source';
-import { appName, getPageImageUrl } from '@/lib/shared';
+import { getAppName, getPageImageUrl } from '@/lib/shared';
 
 export const revalidate = false;
 
 export async function GET(_req: Request, { params }: RouteContext<'/og/docs/[...slug]'>) {
   const { slug } = await params;
-  const page = source.getPage(slug.slice(0, -1));
+  const locale = slug[0];
+  const page = source.getPage(slug.slice(1, -1), locale);
   if (!page) notFound();
 
   return generateOGImage({
     title: page.data.title,
     description: page.data.description,
-    site: appName,
+    site: getAppName(locale),
   });
 }
 

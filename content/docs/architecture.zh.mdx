@@ -1,0 +1,137 @@
+---
+title: 伺服器架構
+description: 整理各服務處理程序、通訊 port、資料庫與彼此的關係。
+---
+
+<Callout type="warn" title="版本說明">
+  本頁資訊以 2004 年外洩的 1.6 伺服器端版本為準。1.9 從未有公開外洩的伺服器端版本，但其架構應與 1.6 相近。
+</Callout>
+
+HEAT Project 伺服器端是 2004–2006 年 Windows Server / SQL Server 2000 時代的多處理程序架構：
+數個 MFC/Win32 服務透過 raw TCP socket 互相通訊，並以 ODBC 將資料持久化到 SQL Server。
+以下內容整理自二進位分析、設定檔、log 與 SQL 備份。
+
+## 服務拓撲
+
+<Mermaid
+  chart={`
+flowchart LR
+  Client["客戶端"]
+  Upgrade["UpgradeSvr :10001"]
+  Auth["AuthSvr :10002"]
+  LMSvr["LMSvr :15002"]
+  Lobby["LobbySvr :15003"]
+  Launch["LaunchSvr :5001"]
+  Game["DoobicServer"]
+  Log["LogSvr :20001"]
+
+  Client -->|"啟動器更新"| Upgrade
+  Client --> Auth
+  Auth -->|"Lobby IP/port"| Client
+  Client --> Lobby
+  Lobby -->|"啟動遊戲伺服器"| Launch
+  Launch -->|"啟動與監控"| Game
+  Client --> Game
+  Game -->|"rank / exp 等結果"| Lobby
+  LMSvr -.->|"輪詢狀態"| Lobby
+  Lobby --> Log
+  Game --> Log
+`}
+/>
+
+## 處理程序一覽
+
+| 服務 | 主要職責 | 監聽 port | 資料庫 |
+| --- | --- | --- | --- |
+| UpgradeSvr | 啟動器版本檢查與 patch 檔案下載 | 10001 | `upgradesvr` |
+| AuthSvr | 帳號驗證與 Lobby 分配 | 10002 | `authsvr` |
+| LMSvr | 登入/登出旁路、計費與防沉迷記錄 | 15002 | `ChnLogDB` |
+| LobbySvr | 大廳與核心業務邏輯 | 15003 | `heatsvr` |
+| LaunchSvr | 遊戲伺服器啟動與監控 | 5001 | 無 |
+| DoobicServer | 遊戲伺服器 | 由 LaunchSvr 決定（10004 + room ID） | 無（經 `LobbySvr` 寫入 `heatsvr`） |
+| LogSvr | 遊戲/物品/作弊稽核日誌 | 20001 | `heatsvrlog` |
+| Starter / ServiceManager | Windows 服務包裝、watchdog 與管理介面 | 10000 | 管理工具查詢 `authsvr` / `heatsvr` |
+
+## 服務說明
+
+### UpgradeSvr — 啟動器更新服務（TCP 10001）
+
+提供啟動器版本檢查，回傳啟動器所需版本、patch / 檔案伺服器連線資訊，以及當日公告訊息。設定記錄了服務通訊 port、連線數上限、版本標示、後端資料庫與公告網址等資訊。
+
+### AuthSvr — 帳號驗證服務（TCP 10002）
+
+Windows 服務「AuthSvr」，負責：
+
+- 驗證客戶端帳號與密碼，並拒絕重複登入。
+- 將登入與登出稽核記錄寫入 `authsvr`。
+- 回傳 Lobby 分配結果給客戶端，包含 Lobby 伺服器 ID、IP、port、狀態、最大人數與目前人數。
+- 由設定檔決定 Lobby 伺服器清單、認證模式與後端資料庫 DSN。
+- 其連線記錄包含帳號、密碼、客戶端 IP 與獲派 Lobby 等資訊。
+
+### LMSvr — 登入/登出旁路服務（TCP 15002）
+
+Windows 服務「LMSvr」。此服務**不是登入閘門**，而是觀察者與旁路服務，不在客戶端 → Auth → Lobby → Game 的主要路徑上：
+
+- **輪詢 Lobby 伺服器：** 主動連線各 Lobby 伺服器，讀取狀態與人數，log 中的人數取樣即來自此處。
+- **計費／防沉迷掛鉤：** 向計費／防沉迷系統標記使用者登入與登出，並寫入 `ChnLogDB`（並非核心遊戲資料庫）。
+- **啟動時清理過期工作階段：** 重置稽核記錄與 Lobby 狀態，並處理上次執行留下的角色與登出記錄。
+- 其事件記錄包含使用者 ID、IP、付費類型、連線 ID 與 Lobby 伺服器 ID 等資訊。
+
+即使 LMSvr 停止運作，遊戲仍能正常進行：帳號驗證由 AuthSvr 完成、大廳業務由 LobbySvr 直接處理 `heatsvr`，而 DoobicServer 完全不參考 LMSvr。缺少 LMSvr 只會失去計費／防沉迷的登入登出記錄、大廳人數統計與過期工作階段清理，對局與配對不受影響。
+
+### LobbySvr — 大廳與業務邏輯服務（TCP 15003，DB `heatsvr`）
+
+伺服器中最大的業務邏輯服務（資料庫中稱為 HeatSvr）。設定包含服務通訊 port、Lobby 伺服器 ID、LaunchSvr 位址清單、LMSvr 與 LogSvr 位址、頻道名稱、GM 訊息、檔案完整性校驗值與後端資料庫。
+
+服務擁有完整的玩家與資料庫模型（皆透過 ODBC 與預存程序）：
+
+- **帳號／角色：** 建立、列出、更新、刪除與改名，處理等級、金錢、經驗、擊殺/死亡、公會、國家、外觀與排名。
+- **庫存／商店／技能／勳章：** 角色庫存、技能、勳章、物品與勳章定義，以及每日勳章發放。
+- **社交：** 好友、公會主檔，以及公會加入、等待、建立與更新操作。
+- **頻道／排名／日誌：** 頻道、角色排名、排名更新、遊戲/物品/作弊/公會日誌、地圖物品生成、每日訊息與交易記錄。
+- 處理遊戲伺服器的就緒通知，並告訴客戶端應加入哪一個遊戲伺服器。
+- 另有多個營運變體，僅調整私服經濟參數（例如啟動資金與經驗需求）。
+
+### LogSvr — 日誌服務（TCP 20001）
+
+接收由 LobbySvr 與遊戲伺服器送來的遊戲、物品與作弊稽核記錄，並寫入 `heatsvrlog` 資料庫。本身是一個較輕量的服務。
+
+### LaunchSvr — 遊戲伺服器啟動與監控（TCP 5001）
+
+設定描述了 Lobby 位址、可啟動的遊戲伺服器數量、遊戲伺服器執行檔位置，以及各遊戲伺服器實例的主機名稱、地圖、回合數與人數等屬性。
+
+- 接收 LobbySvr 的請求後，依上述屬性啟動 DoobicServer 實例，將其連接至 Lobby，並監控與在異常時重新啟動。
+- 每個實例的遊戲 port 由遊戲房間 ID 決定（例如 10004 + room ID），並以命令列參數傳給 DoobicServer。
+- 與 LobbySvr 之間透過啟動與停止訊息控制；同時接收 DoobicServer 的登記、心跳與終止請求。
+- LaunchSvr 不會對 DoobicServer 回傳 TCP 訊息。
+
+### DoobicServer — 遊戲伺服器
+
+DoobicServer 是遊戲伺服器的應用層包裝，實際的網路與對局執行由 LithTech Jupiter engine server 負責（包含伺服器引擎、資源檔與遊戲邏輯模組）。它由 LaunchSvr 以命令列參數啟動（包括由 LaunchSvr 依遊戲房間 ID 決定的遊戲 port），並讀取遊戲伺服器設定（最大玩家數、伺服器 FPS、地圖與地圖循環、回合計時與頻寬等）。
+
+- 由 LaunchSvr 以命令列參數啟動，主機、地圖、回合數、人數、port、是否友軍傷害、換隊與公會戰等均由參數傳入。
+- 開啟兩個 TCP client 連線：向 LaunchSvr 登記、定期 heartbeat 與請求終止；向 LobbySvr 回報 ready、玩家進入/離開、經驗結算、隊伍變更、rank 與公會戰結果等。
+- 本身沒有 listening socket，實際玩家流量（由 LaunchSvr 決定的遊戲 port）由伺服器引擎擁有；遊戲邏輯事件透過引擎的 callback 介面傳入，再轉譯為送往 LobbySvr 的訊息。
+- 不直接存取資料庫，所有分數、經驗、排名與公會結果皆透過 LobbySvr 持久化到 `heatsvr`。
+- 生命週期：無人加入 2 分鐘後自動結束；關閉時停止引擎 tick、通知 LobbySvr 與 LaunchSvr，並在逾時後退出。
+- 隨附的遊戲物件模組負責武器/彈藥購買、回合、炸彈、聊天、交易、好友、勳章、技能/職業與重生等；道具清單定義武器與角色道具。
+
+### Starter 與 ServiceManager — 服務控制與管理
+
+- **Starter**（TCP 10000）：Windows 服務包裝與 watchdog，控制各服務的啟動、停止與重啟。
+- **ServiceManager**（MFC 管理介面）：載入服務拓撲，負責整組服務的啟動/停止、連線管理、新增伺服器、操作遊戲伺服器、編輯帳號，以及查詢登入稽核與角色資料。
+- 處理程序拓撲以純文字格式描述（由 ServiceManager / Starter 讀取），包含服務索引、名稱、主機、綁定位址與通訊 port。
+- 另有提供遊戲伺服器的 crash-dump 輔助腳本。
+
+## 資料層
+
+共有四個 **Microsoft SQL Server** 資料庫（備份為 SQL Server 備份格式，並非 SQLite）：
+
+| 資料庫 | 大小 | 內容 |
+| --- | --- | --- |
+| `authsvr` | ~4 MB | 帳號/密碼/付費類型、登入稽核 |
+| `heatsvr` | ~17 MB | 角色、庫存、技能、勳章、好友、公會、頻道、物品、排名、每日訊息與交易記錄 |
+| `heatsvrlog` | ~47 MB | 遊戲、物品、作弊與公會日誌 |
+| `upgradesvr` | ~3 MB | 啟動器版本、patch 檔案伺服器資訊、每日訊息 |
+
+各服務大量使用預存程序處理角色、排名、公會、日誌與計費等操作。

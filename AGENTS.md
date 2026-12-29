@@ -34,6 +34,19 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 1. **Commit after every logical change** — even small ones.
 2. **Never push commits.**
 
+## Documentation & Terminology
+
+- The site is bilingual: **English is the primary language** (`en`, default) and **Traditional Chinese (Hong Kong) is the translation** (`zh`). Write content in English first, then add the Chinese translation.
+- Content files follow the Fumadocs dot i18n convention: English uses the default file name (e.g. `index.mdx`, `meta.json`), and Chinese uses the `.zh` suffix (e.g. `index.zh.mdx`, `meta.zh.json`).
+- **Never translate technical terminology into Chinese**. Keep the original English term as-is (e.g. `AuthSvr`, `DoobicServer`, `ATTACHMENTS.txt`, `nReason`, `chCharName`).
+- Never use `埠`; write `port` instead (e.g. `通訊 port`, `監聽 port`).
+- For Korean terminology, keep the Korean term and append the translation in parentheses after it: `용어 (translation)`.
+- Use `火線特戰隊` for the game's Chinese name. `火線任務` is a China-only term and must not be used.
+- The game's English name is `HEAT Project`. Never use `HEAT` or `Fire Team` on their own.
+- There are two major versions of the game:
+  - `1.6`: 2004 China build with a leaked server side; versions `1.6.6` and `1.6.7`.
+  - `1.9`: newer build and the most widely played version; variants include HK, TW, and `c4online` (a private-server build made from leaked latest source code).
+
 # Git Commit Guidelines
 
 All commit messages MUST strictly follow the **Conventional Commits** specification (`v1.0.0`).

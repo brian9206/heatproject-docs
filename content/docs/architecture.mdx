@@ -1,69 +1,137 @@
 ---
-title: 伺服器架構
-description: 整理各服務處理程序、通訊埠與彼此的關係。
+title: Server Architecture
+description: Overview of each service process, communication port, database, and their relationships.
 ---
 
-import { Step, Steps } from 'fumadocs-ui/components/steps';
-import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
-
-<Callout type="info" title="佔位內容">
-  本章節的服務列表與連線資訊為示例，實際內容待以分析證據補齊。
+<Callout type="warn" title="Version note">
+  This page is based on the 1.6 server side leaked in 2004. 1.9 never had a publicly leaked server side, but its architecture should be similar to 1.6.
 </Callout>
 
-HEAT 伺服器由多個獨立處理程序組成，分別負責版本更新、帳號驗證、大廳管理、遊戲對局與日誌記錄。
-各服務以 TCP 通訊，並透過設定檔決定監聽位址與後端資料庫。
+The HEAT Project server side is a multi-process architecture from the 2004–2006 Windows Server / SQL Server 2000 era:
+several MFC/Win32 services communicate with each other over raw TCP sockets and persist data to SQL Server via ODBC.
+The following is compiled from binary analysis, configuration files, logs, and SQL backups.
 
-## 服務拓撲
-
-```text
-        客戶端
-          │
-          ├─► 更新服務       :00000
-          ├─► 驗證服務       :00000
-          └─► 大廳服務       :00000
-                 │
-                 ├─► 遊戲伺服器  :00000
-                 └─► 日誌服務    :00000
-```
-
-## 服務關聯
+## Service Topology
 
 <Mermaid
   chart={`
 flowchart LR
-  Client[客戶端] --> Upgrade[更新服務]
-  Client --> Auth[驗證服務]
-  Client --> Lobby[大廳服務]
-  Lobby --> Game[遊戲伺服器]
-  Lobby --> Log[日誌服務]
-  Game --> Lobby
+  Client["Client"]
+  Upgrade["UpgradeSvr :10001"]
+  Auth["AuthSvr :10002"]
+  LMSvr["LMSvr :15002"]
+  Lobby["LobbySvr :15003"]
+  Launch["LaunchSvr :5001"]
+  Game["DoobicServer"]
+  Log["LogSvr :20001"]
+
+  Client -->|"Launcher update"| Upgrade
+  Client --> Auth
+  Auth -->|"Lobby IP/port"| Client
+  Client --> Lobby
+  Lobby -->|"Start game server"| Launch
+  Launch -->|"Start and monitor"| Game
+  Client --> Game
+  Game -->|"rank / exp results"| Lobby
+  LMSvr -.->|"Poll status"| Lobby
+  Lobby --> Log
+  Game --> Log
 `}
 />
 
-## 處理程序一覽
+## Process Overview
 
-| 服務 | 角色 | 通訊埠 | 狀態 |
+| Service | Main responsibility | Listening port | Database |
 | --- | --- | --- | --- |
-| 更新服務 | 版本檢查與檔案下載 | 00000 | 佔位 |
-| 驗證服務 | 帳號驗證與大廳分配 | 00000 | 佔位 |
-| 大廳服務 | 角色、房間與社交功能 | 00000 | 佔位 |
-| 遊戲伺服器 | 對局邏輯與結果回報 | 00000 | 佔位 |
-| 日誌服務 | 行為與稽核記錄 | 00000 | 佔位 |
+| UpgradeSvr | Launcher version check and patch file download | 10001 | `upgradesvr` |
+| AuthSvr | Account authentication and Lobby assignment | 10002 | `authsvr` |
+| LMSvr | Login/logout sidecar, billing and anti-addiction logging | 15002 | `ChnLogDB` |
+| LobbySvr | Lobby and core business logic | 15003 | `heatsvr` |
+| LaunchSvr | Game server launch and monitoring | 5001 | None |
+| DoobicServer | Game server | Determined by LaunchSvr (10004 + room ID) | None (written to `heatsvr` via `LobbySvr`) |
+| LogSvr | Game/item/cheat audit logs | 20001 | `heatsvrlog` |
+| Starter / ServiceManager | Windows service wrapper, watchdog, and management UI | 10000 | Management tools query `authsvr` / `heatsvr` |
 
-## 服務說明
+## Service Details
 
-<Tabs items={['服務啟動', '設定檔', '監控機制']}>
-  <Tab>
-    各服務由管理器依設定檔順序啟動，並監控存活狀態。此區塊為佔位說明。
-  </Tab>
-  <Tab>
-    連線位址、通訊埠與資料庫來源均記錄於各服務的設定檔中。此區塊為佔位說明。
-  </Tab>
-  <Tab>
-    服務異常時由監控程式嘗試重啟並寫入記錄。此區塊為佔位說明。
-  </Tab>
-</Tabs>
+### UpgradeSvr — Launcher update service (TCP 10001)
 
-<Callout type="warn">
-  待補充：詳細的啟動參數、服務相依性與實際位址配置。
-</Callout>
+Provides launcher version checks, returning the required launcher version, patch / file server connection info, and the daily announcement. The configuration records the service communication port, connection limit, version label, backend database, and announcement URL.
+
+### AuthSvr — Account authentication service (TCP 10002)
+
+Windows service "AuthSvr", responsible for:
+
+- Authenticating client accounts and passwords, and rejecting duplicate logins.
+- Writing login and logout audit records to `authsvr`.
+- Returning the Lobby assignment result to the client, including the Lobby server ID, IP, port, status, max players, and current players.
+- The configuration determines the Lobby server list, authentication mode, and backend database DSN.
+- Its connection records include the account, password, client IP, and assigned Lobby.
+
+### LMSvr — Login/logout sidecar service (TCP 15002)
+
+Windows service "LMSvr". This service is **not a login gate**; it is an observer and sidecar service, and is not on the main Client → Auth → Lobby → Game path:
+
+- **Polls Lobby servers:** Actively connects to each Lobby server to read status and player counts; the player-count samples in the logs come from here.
+- **Billing / anti-addiction hooks:** Marks user login and logout with the billing / anti-addiction system and writes to `ChnLogDB` (not the core game database).
+- **Cleans up expired sessions on startup:** Resets audit records and Lobby state, and handles character and logout records left over from the previous run.
+- Its event records include the user ID, IP, payment type, connection ID, and Lobby server ID.
+
+Even if LMSvr stops running, the game still works normally: account authentication is handled by AuthSvr, lobby business is handled directly by LobbySvr against `heatsvr`, and DoobicServer does not reference LMSvr at all. Losing LMSvr only loses billing / anti-addiction login and logout records, lobby player-count statistics, and expired-session cleanup; matches and matchmaking are unaffected.
+
+### LobbySvr — Lobby and business logic service (TCP 15003, DB `heatsvr`)
+
+The largest business logic service on the server (called HeatSvr in the database). The configuration includes the service communication port, Lobby server ID, LaunchSvr address list, LMSvr and LogSvr addresses, channel name, GM message, file integrity checksum, and backend database.
+
+The service owns the complete player and database model (all via ODBC and stored procedures):
+
+- **Account / character:** Create, list, update, delete, and rename, handling level, money, experience, kills/deaths, guild, country, appearance, and ranking.
+- **Inventory / shop / skills / medals:** Character inventory, skills, medals, item and medal definitions, and daily medal grants.
+- **Social:** Friends, guild master data, and guild join, wait, create, and update operations.
+- **Channel / ranking / logs:** Channels, character rankings, ranking updates, game/item/cheat/guild logs, map item spawning, daily messages, and trade records.
+- Handles game server ready notifications and tells the client which game server to join.
+- There are also several operational variants that only adjust private-server economy parameters (such as starting funds and experience requirements).
+
+### LogSvr — Log service (TCP 20001)
+
+Receives game, item, and cheat audit records sent by LobbySvr and the game server, and writes them to the `heatsvrlog` database. It is a relatively lightweight service.
+
+### LaunchSvr — Game server launch and monitoring (TCP 5001)
+
+The configuration describes the Lobby address, the number of launchable game servers, the game server executable path, and attributes of each game server instance such as hostname, map, round count, and player count.
+
+- On receiving a request from LobbySvr, launches a DoobicServer instance with the above attributes, connects it to the Lobby, and monitors and restarts it on failure.
+- Each instance's game port is determined by the game room ID (e.g. 10004 + room ID) and passed to DoobicServer as a command-line argument.
+- Controlled via start and stop messages with LobbySvr; also receives registration, heartbeat, and termination requests from DoobicServer.
+- LaunchSvr does not send TCP messages back to DoobicServer.
+
+### DoobicServer — Game server
+
+DoobicServer is the application-layer wrapper for the game server; the actual networking and match execution is handled by the LithTech Jupiter engine server (including the server engine, resource files, and game logic modules). It is launched by LaunchSvr with command-line arguments (including the game port determined by LaunchSvr from the game room ID), and reads the game server configuration (max players, server FPS, map and map rotation, round timer, bandwidth, etc.).
+
+- Launched by LaunchSvr with command-line arguments; host, map, round count, player count, port, friendly fire, team switching, and guild war are all passed as arguments.
+- Opens two TCP client connections: registers with LaunchSvr, sends periodic heartbeats, and requests termination; reports ready, player join/leave, experience settlement, team changes, rank, and guild war results to LobbySvr.
+- Has no listening socket of its own; actual player traffic (on the game port determined by LaunchSvr) is owned by the server engine; game logic events arrive through the engine's callback interface and are translated into messages sent to LobbySvr.
+- Does not access the database directly; all scores, experience, rankings, and guild results are persisted to `heatsvr` via LobbySvr.
+- Lifecycle: automatically exits 2 minutes after no one joins; on shutdown, stops the engine tick, notifies LobbySvr and LaunchSvr, and exits after a timeout.
+- The bundled game object module handles weapon/ammo purchases, rounds, bombs, chat, trading, friends, medals, skills/classes, and respawning; the item list defines weapons and character items.
+
+### Starter and ServiceManager — Service control and management
+
+- **Starter** (TCP 10000): Windows service wrapper and watchdog, controlling the start, stop, and restart of each service.
+- **ServiceManager** (MFC management UI): Loads the service topology and handles starting/stopping the whole service set, connection management, adding servers, operating game servers, editing accounts, and querying login audits and character data.
+- The process topology is described in plain text (read by ServiceManager / Starter), including service index, name, host, bind address, and communication port.
+- A crash-dump helper script for the game server is also provided.
+
+## Data Layer
+
+There are four **Microsoft SQL Server** databases (backups are in SQL Server backup format, not SQLite):
+
+| Database | Size | Contents |
+| --- | --- | --- |
+| `authsvr` | ~4 MB | Account/password/payment type, login audit |
+| `heatsvr` | ~17 MB | Characters, inventory, skills, medals, friends, guilds, channels, items, rankings, daily messages, and trade records |
+| `heatsvrlog` | ~47 MB | Game, item, cheat, and guild logs |
+| `upgradesvr` | ~3 MB | Launcher version, patch file server info, daily messages |
+
+The services make heavy use of stored procedures for character, ranking, guild, log, and billing operations.

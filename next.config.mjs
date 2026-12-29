@@ -20,6 +20,9 @@ const config = {
     unoptimized: true,
   },
   reactStrictMode: true,
+  experimental: {
+    globalNotFound: true,
+  },
   ...(allowedDevOrigins.length > 0 && { allowedDevOrigins }),
 };
 

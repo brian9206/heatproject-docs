@@ -1,0 +1,13 @@
+{
+  "title": "HEAT Project 研究彙編",
+  "description": "HEAT Project（火線特戰隊）伺服器與客戶端研究資料彙編",
+  "pages": [
+    "index",
+    "---研究內容---",
+    "architecture",
+    "database",
+    "protocol",
+    "---附錄---",
+    "glossary"
+  ]
+}

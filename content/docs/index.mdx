@@ -1,52 +1,38 @@
 ---
-title: 總覽
-description: HEAT Project（火線任務）研究資料彙編的起點與導覽。
+title: Overview
+description: Starting point and guide for the HEAT Project research compendium.
 ---
 
-import { Step, Steps } from 'fumadocs-ui/components/steps';
+Welcome to the **HEAT Project Research Compendium**. This document compiles my reverse-engineering research from the past twenty years, covering analysis of the **HEAT Project** (火線特戰隊) server and client, including service architecture, databases, network protocols, and terminology for reference and cross-checking.
 
-<Callout type="warn" title="佔位內容">
-  本站目前為版面示範，內文多為佔位資料，正式研究內容將逐步補上。
-</Callout>
+## Game Versions
 
-歡迎來到 **HEAT Project 研究彙編**。本文件整理「火線任務」（Fire Team / HEAT）伺服器端與客戶端的分析資料，
-涵蓋服務架構、資料庫、通訊協定與相關名詞，方便查閱與交叉比對。
+| Version | Description |
+| --- | --- |
+| `1.6` | 2004 China build with a leaked server side; versions 1.6.6 and 1.6.7. |
+| `1.9` | Newer build and the most widely played version; includes HK, TW, and `c4online` variants (`c4online` is a private-server build made from leaked latest source code). |
 
-## 內容導覽
+## Contents
 
 <Cards>
   <Card
-    title="伺服器架構"
-    description="各服務處理程序的角色、通訊埠與啟動關係。"
+    title="Server Architecture"
+    description="Roles, communication ports, and startup relationships of each service process."
     href="./architecture"
   />
   <Card
-    title="資料庫"
-    description="資料表結構、預存程序與資料流。"
+    title="Database"
+    description="Table schemas, stored procedures, and data flow."
     href="./database"
   />
   <Card
-    title="網路協定"
-    description="登入、大廳與遊戲封包的格式與流程。"
+    title="Network Protocol"
+    description="Formats and flows of login, lobby, and game packets."
     href="./protocol"
   />
   <Card
-    title="術語表"
-    description="研究過程中出現的縮寫與專有名詞。"
+    title="Glossary"
+    description="Abbreviations and technical terms used throughout the research."
     href="./glossary"
   />
 </Cards>
-
-## 彙編原則
-
-<Steps>
-  <Step title="以二進位證據為基準">
-    逐一記錄檔案、位址與字串來源，確保結論可追溯。
-  </Step>
-  <Step title="區分事實與推測">
-    明確標示已驗證的行為與待確認的假設。
-  </Step>
-  <Step title="持續補充與校正">
-    新版本的發現會同步更新既有頁面。
-  </Step>
-</Steps>

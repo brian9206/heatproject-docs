@@ -1,13 +1,13 @@
 {
-  "title": "HEAT Project 研究彙編",
-  "description": "HEAT Project（火線任務）伺服器與客戶端研究資料彙編",
+  "title": "HEAT Project Research Compendium",
+  "description": "HEAT Project server and client research compendium",
   "pages": [
     "index",
-    "---研究內容---",
+    "---Research---",
     "architecture",
     "database",
     "protocol",
-    "---附錄---",
+    "---Appendix---",
     "glossary"
   ]
 }
