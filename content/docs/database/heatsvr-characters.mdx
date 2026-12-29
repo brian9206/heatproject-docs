@@ -4,9 +4,7 @@ description: "heatsvr CharMain, NewCharInven (47 item columns), CharSkill, CharM
 ---
 
 <Callout type="warn" title="Version note">
-
-This section documents the SQL Server databases of a **1.6-based analysis** (from the 2004 server-side version). Table and stored procedure definitions come from restoring `db/authsvr_2014.bak`, `db/heatsvr_2014.bak`, `db/heatsvrlog_2014.bak` and `db/upgradesvr_2014.bak` (SQL Server 2014 backups, internal version `782`) and exporting their metadata and DDL. Possible column values come from stored procedure SQL bodies, schema defaults, extended properties and domain code values. **Live row contents and row counts from the database are intentionally excluded.** Version 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
-
+  This page is based on the 1.6 server side leaked in 2004. 1.9 never had a publicly leaked server side, but its architecture should be similar to 1.6.
 </Callout>
 
 This page documents `heatsvr`'s core character tables (`CharMain`, `NewCharInven`, `CharSkill`, `CharMedal`) and character change-audit tables (`ChangeCharNameLog`, `ChangeCharStatLog`). Relationships among them are maintained by SQL statements and procedures (`CharNameChangeSP`, `UpdateCharMain`, `UpdateCharMainExp`, `UpdateCharMainStat`, `UpdateCharInven`, `UpdateCharSkill`, `DeleteCharWeekly`), **not** by foreign-key constraints.

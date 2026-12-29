@@ -4,9 +4,7 @@ description: "heatsvr ItemBase, drop and reward tables, TodayMsg, AuthLog, gmacc
 ---
 
 <Callout type="warn" title="Version note">
-
-This section documents the SQL Server databases of a **1.6-based analysis** (from the 2004 server-side version). Table and stored procedure definitions come from restoring `db/authsvr_2014.bak`, `db/heatsvr_2014.bak`, `db/heatsvrlog_2014.bak` and `db/upgradesvr_2014.bak` (SQL Server 2014 backups, internal version `782`) and exporting their metadata and DDL. Possible column values come from stored procedure SQL bodies, schema defaults, extended properties and domain code values. **Live row contents and row counts from the database are intentionally excluded.** Version 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
-
+  This page is based on the 1.6 server side leaked in 2004. 1.9 never had a publicly leaked server side, but its architecture should be similar to 1.6.
 </Callout>
 
 This page documents `heatsvr`'s shop item catalogue (`ItemBase`), item drop and level-reward probability rules (`GenMapItem`, `GenLevelItem`), daily notice (`TodayMsg`), online-state table (`AuthLog`), GM account table (`gmacc`), certificate/reject-queue and legacy OGB tables — plus `medalbase`, which is referenced by medal queries but not present in `db/heatsvr_2014.bak`.

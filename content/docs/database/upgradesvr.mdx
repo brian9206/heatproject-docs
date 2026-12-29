@@ -4,9 +4,7 @@ description: "`upgradesvr` database: FileFtp, FileVerIndex, FileVersion, Test an
 ---
 
 <Callout type="warn" title="Version note">
-
-This section documents the SQL Server databases of a **1.6-based analysis** (from the 2004 server-side version). Table and stored procedure definitions come from restoring `db/authsvr_2014.bak`, `db/heatsvr_2014.bak`, `db/heatsvrlog_2014.bak` and `db/upgradesvr_2014.bak` (SQL Server 2014 backups, internal version `782`) and exporting their metadata and DDL. Possible column values come from stored procedure SQL bodies, schema defaults, extended properties and domain code values. **Live row contents and row counts from the database are intentionally excluded.** Version 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
-
+  This page is based on the 1.6 server side leaked in 2004. 1.9 never had a publicly leaked server side, but its architecture should be similar to 1.6.
 </Callout>
 
 `upgradesvr` is the patch-manifest and version-mapping database in `db/upgradesvr_2014.bak`. It has **4 user tables** (`FileFtp`, `FileVerIndex`, `FileVersion`, `Test`) and **0 stored procedures** — all reads and updates of its data are direct SQL statements against these tables.

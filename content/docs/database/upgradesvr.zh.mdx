@@ -4,9 +4,7 @@ description: "`upgradesvr` 資料庫：FileFtp、FileVerIndex、FileVersion、Te
 ---
 
 <Callout type="warn" title="版本說明">
-
-本節以 **1.6 版為分析基礎**（源自 2004 年伺服器版本）記錄其 SQL Server 資料庫。資料表與預存程序定義來自將 `db/authsvr_2014.bak`、`db/heatsvr_2014.bak`、`db/heatsvrlog_2014.bak` 與 `db/upgradesvr_2014.bak`（SQL Server 2014 備份，內部版本 `782`）還原後匯出的結構中繼資料與 DDL。欄位可能值說明取自預存程序 SQL 主體、Schema 預設限制、延伸屬性與領域代碼值。**本文件刻意不包含即時資料內容或備份資料列數統計。** 1.9 從未有公開外流的伺服器端，因此不涵蓋 1.9 的資料庫細節。
-
+  本頁資訊以 2004 年外洩的 1.6 伺服器端版本為準。1.9 從未有公開外洩的伺服器端版本，但其架構應與 1.6 相近。
 </Callout>
 
 `upgradesvr` 是 `db/upgradesvr_2014.bak` 中的 patch 清單與版本對應資料庫，包含 **4 張使用者表**（`FileFtp`、`FileVerIndex`、`FileVersion`、`Test`）以及 **0 個預存程序**——對這些表的讀寫全部以直接 SQL 語句進行。

@@ -4,9 +4,7 @@ description: "`heatsvr` 的 ItemBase、掉落與獎勵規則表、TodayMsg、Aut
 ---
 
 <Callout type="warn" title="版本說明">
-
-本節以 **1.6 版為分析基礎**（源自 2004 年伺服器版本）記錄其 SQL Server 資料庫。資料表與預存程序定義來自將 `db/authsvr_2014.bak`、`db/heatsvr_2014.bak`、`db/heatsvrlog_2014.bak` 與 `db/upgradesvr_2014.bak`（SQL Server 2014 備份，內部版本 `782`）還原後匯出的結構中繼資料與 DDL。欄位可能值說明取自預存程序 SQL 主體、Schema 預設限制、延伸屬性與領域代碼值。**本文件刻意不包含即時資料內容或備份資料列數統計。** 1.9 從未有公開外流的伺服器端，因此不涵蓋 1.9 的資料庫細節。
-
+  本頁資訊以 2004 年外洩的 1.6 伺服器端版本為準。1.9 從未有公開外洩的伺服器端版本，但其架構應與 1.6 相近。
 </Callout>
 
 本頁記錄 `heatsvr` 的商店物品目錄（`ItemBase`）、物品掉落與等級獎勵機率規則表（`GenMapItem`、`GenLevelItem`）、每日公告（`TodayMsg`）、在線狀態表（`AuthLog`）、GM 帳號表（`gmacc`）、憑證／拒絕佇列與韓版 OGB 舊表——另外也記錄被勳章查詢引用、但不在 `db/heatsvr_2014.bak` 內的 `medalbase` 欄位。
