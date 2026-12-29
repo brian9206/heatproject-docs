@@ -3,6 +3,7 @@
   "description": "HEAT Project server and client research compendium",
   "pages": [
     "index",
-    "server-research"
+    "server-research",
+    "client-research"
   ]
 }

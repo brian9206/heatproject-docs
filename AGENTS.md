@@ -39,6 +39,7 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - The site is English-only (`en`, default).
 - Content files use the default Fumadocs file names (e.g. `index.mdx`, `meta.json`). Do not add `.zh` variants.
 - Keep technical terminology in its original form (e.g. `AuthSvr`, `DoobicServer`, `ATTACHMENTS.txt`, `nReason`, `chCharName`).
+- For network messages, use the message name and link to its section on the matching Network Protocol page (e.g. `[MSG_ID_CHEAT_REPORT_REQ](/en/server-research/protocol/game-rooms#msg_id_cheat_report_req)`). Do not write numeric message values (e.g. `0x4723`) in content pages.
 - The game's English name is `HEAT Project`. Never use `HEAT` or `Fire Team` on their own.
 - There are two major versions of the game:
   - `1.6`: 2004 China build with a leaked server side; versions `1.6.6` and `1.6.7`.

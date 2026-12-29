@@ -1,0 +1,202 @@
+---
+title: Anti-Cheat Features
+description: Client-side cheat detection logic in the 1.9 client and its server reporting path.
+---
+
+<Callout type="warn" title="Version note">
+  This page describes the 1.9 client analysis (`cshell.dll` and its localized strings in `CRES.DLL`). All automatic detection logic runs on the client; the 1.9 server-side behavior is inferred from the 1.6 server and the shared message definitions.
+</Callout>
+
+The 1.9 client ships an anti-cheat module (`CHEATInterfaceMgr`) built around four automatic detectors:
+
+| Detection | Trigger | User message | Report |
+| --- | --- | --- | --- |
+| Speed / accelerator hack | Two game clocks diverge repeatedly while in a match | `偵測到加速器` (accelerator detected) | Immediate cheat report with `nReason = 1`, then logout request |
+| Known cheat process | Process list contains a blacklisted executable | `使用外掛程式` (cheat program in use) | Delayed cheat report with `nReason = 6` |
+| Blacklisted window title | Any visible window title matches a hard-coded title | `發現道具使用異常,故無法進入遊戲` (abnormal item use detected, cannot enter game) | Delayed cheat report with `nReason = 6` |
+| Inventory integrity | Client, server, and lobby item lists disagree | `發現道具使用異常,故無法進入遊戲` | Delayed cheat report with `nReason = 6` |
+
+All four converge on [MSG_ID_CHEAT_REPORT_REQ](/en/server-research/protocol/game-rooms#msg_id_cheat_report_req). On the server, `LobbySvr` receives the report and persists it into `CheatCharLOG` through `SetCheatCharLogSP` (see [heatsvrlog](/en/server-research/database/heatsvrlog)). `CheatCharLOG.nType` is `1` for speed hacks and `6` for cheat-program/integrity reports.
+
+## Central Anti-Cheat Module
+
+`CHEATInterfaceMgr` owns the per-session anti-cheat state and drives most of the detectors from one periodic update:
+
+- **On entering the world**, it requests the server-side item baseline via [MSG_ID_USER_ITEM_CHECK_REQ](/en/server-research/protocol/characters#msg_id_user_item_check_req) and initializes the item-state suspect flag used by the UI.
+- **Every 30 seconds**, while no report is already armed, it scans the running process list for blacklisted executables.
+- **On every tick**, while the window-title scan is enabled, it enumerates visible windows and compares their titles against the blacklist.
+- **Report arming**: a single armed flag plus a timestamp is shared by the delayed-detection paths (process scan, window blacklist, inventory integrity). Once armed, the next periodic tick waits 4 seconds and then sends [MSG_ID_CHEAT_REPORT_REQ](/en/server-research/protocol/game-rooms#msg_id_cheat_report_req) with `nReason = 6` and the current account/character name. The speed-hack detector bypasses this timer and reports immediately.
+
+Because the same armed state is shared, an item-integrity failure, a window-title match, and a process-scan hit all produce the same delayed `nReason = 6` report; only the message shown to the player differs.
+
+<Mermaid
+  chart={`
+flowchart TD
+  Tick["Periodic anti-cheat tick"] --> Armed{"Report armed?"}
+  Armed -- "No" --> Proc["Process scan (30 s interval)"]
+  Armed -- "Yes" --> Delay{"4 s elapsed?"}
+  Delay -- "Yes" --> Report["MSG_ID_CHEAT_REPORT_REQ\nnReason = 6, chAccount"]
+  Proc --> Hit{"Blacklisted process?"}
+  Hit -- "Yes" --> ShowProc["Show 使用外掛程式\narm report timer"]
+  Tick --> Window{"Window scan enabled?"}
+  Window -- "Yes" --> Enum["Enumerate window titles"]
+  Enum --> Match{"Title matched?"}
+  Match -- "Yes" --> ShowItem["Show 發現道具使用異常\narm report timer, disable scan"]
+  Match -- "No" --> Continue["Continue normal update"]
+  Proc -- "No" --> Continue
+`}
+/>
+
+## Detector 1: Speed / Accelerator Hack
+
+The speed check runs from the game client shell update only when the local player is actually in a live match. It compares two independent real-time clock sources:
+
+1. Two clock values are sampled and their deltas from the previous sample are computed.
+2. A sample is only evaluated when the second clock advanced by more than **5 seconds**, so the detector normally observes about one sample every 5+ seconds.
+3. If `deltaB / deltaA >= 0.8`, the game is pacing normally and the consecutive-anomaly counter resets to zero.
+4. If the ratio is below **0.8**, the counter increments. On the **12th consecutive** bad sample — roughly one minute of sustained abnormal pacing — the detector invokes the player-manager hook.
+
+A speed hack typically accelerates the game's own time base so movement and animations run faster. That makes one clock advance faster relative to the other, pulling the ratio under the 0.8 threshold.
+
+On detection, the response is immediate rather than using the 4-second timer:
+
+- sends [MSG_ID_CHEAT_REPORT_REQ](/en/server-research/protocol/game-rooms#msg_id_cheat_report_req) with `nReason = 1` and an empty account field;
+- optional internal flags are set when the game reports the relevant state;
+- plays an alert sound event;
+- sends [MSG_ID_LOGOUT_REQ](/en/server-research/protocol/game-rooms#msg_id_logout_req) to disconnect the player;
+- shows the `偵測到加速器` message.
+
+## Detector 2: Known Cheat Process Scan
+
+On the 30-second interval, the module takes a snapshot of running processes and compares each executable name case-insensitively against two hard-coded names:
+
+- `GameExpert.EXE`
+- `333.exe`
+
+The process names are copied into a small fixed buffer before comparison. If either matches, the detector:
+
+- plays an alert sound event;
+- shows `使用外掛程式`;
+- arms the shared report timer, which sends the `nReason = 6` report 4 seconds later.
+
+## Detector 3: Blacklisted Window Titles
+
+While enabled (initialized to enabled at construction), the module enumerates every top-level window, reads each title, and compares it byte-for-byte against four hard-coded Big5/ANSI titles:
+
+| Blacklisted window title |
+| --- |
+| `555555` |
+| `捉蟲皇后2006-11-2(限制版) Ver_Hk_1.9.19` |
+| `捉虫皇后2006-11-3` |
+| `青蛙下蛋*限制版 2006-11-11` |
+
+The titles look like alternate/private-server or cheat-client windows. Enumeration stops on the first match. The detector then shows `發現道具使用異常,故無法進入遊戲`, arms the shared 4-second report timer, and disables further window scans for the rest of the process lifetime. The subsequent report uses `nReason = 6`.
+
+## Detector 4: Inventory Integrity
+
+This is the main anti-tamper check added in 1.9. It verifies the player's equipped item list from three independent sources and runs in two phases.
+
+### Phase 1: Lobby reference list
+
+1. `CHEATInterfaceMgr` sends [MSG_ID_USER_ITEM_CHECK_REQ](/en/server-research/protocol/characters#msg_id_user_item_check_req) when the player enters the world.
+2. The server answers with [MSG_ID_USER_ITEM_CHECK_ACK](/en/server-research/protocol/characters#msg_id_user_item_check_ack).
+3. On a successful result, the ACK handler asks the anti-cheat module to parse the key/value payload into a reference vector (`m_vecItemList`, also referred to as the lobby item list):
+
+| Key | Meaning |
+| --- | --- |
+| `KN` | One melee/knife-slot item id |
+| `PW%d` | Six primary-weapon item ids (`0..5`) |
+| `SW%d` | Three secondary-weapon item ids (`0..2`) |
+| `TW%d` | Two throwing-weapon item ids (`0..1`) |
+| `CL` | One numeric value stored as `value - 1000` |
+
+Entries whose numeric value is `-1` are skipped. The resulting list is the trusted reference for the later cross-check.
+
+### Phase 2: Three-way cross-check on opcode `0xF2`
+
+When the game protocol delivers binary opcode `0xF2`, the anti-cheat opcode dispatcher builds two more lists and compares all three:
+
+| List | Source | Meaning |
+| --- | --- | --- |
+| `ClientItemList` | Live client memory: the 22-slot item record array, the live item-id array, and one additional player field | What a memory editor would modify |
+| `ServerItemList` | The `0xF2` packet: one count byte followed by 16-bit item ids | What the server says the player has |
+| `m_vecItemList` | The lobby reference list built from [MSG_ID_USER_ITEM_CHECK_ACK](/en/server-research/protocol/characters#msg_id_user_item_check_ack) | Reference copy |
+
+The comparison first requires all three lists to have the same size. It then requires all three item ids at every index to be identical:
+
+```text
+if ClientItemList.size() != ServerItemList.size() -> size mismatch
+if ServerItemList.size() != m_vecItemList.size()  -> size mismatch
+if m_vecItemList.size()  != ClientItemList.size() -> size mismatch
+
+for each index i:
+    if ClientItemList[i] != ServerItemList[i]
+    or ClientItemList[i] != m_vecItemList[i]
+    or ServerItemList[i] != m_vecItemList[i]
+        -> id mismatch
+```
+
+Any mismatch triggers the failure path:
+
+1. Logs the three list sizes or the three item ids through the client debug logger.
+2. Shows `發現道具使用異常,故無法進入遊戲`.
+3. Arms the shared 4-second report timer.
+4. Returns failure from the opcode handler, so the `0xF2` entry is not processed normally.
+5. Approximately 4 seconds later, the periodic tick sends [MSG_ID_CHEAT_REPORT_REQ](/en/server-research/protocol/game-rooms#msg_id_cheat_report_req) with `nReason = 6`.
+
+### Secondary item state (session suspect flag)
+
+In addition to the `0xF2` three-way comparison, the client keeps a second, much simpler piece of item-integrity state: one boolean suspect flag for the current session.
+
+- It is set to **suspect (`1`)** when the player enters the world, before the item list has been confirmed.
+- It is updated by the item-list response path. That path compares the received item count against the player manager's expected count (plus an empty-list condition). Only when the counts agree and the list is considered consistent does the client clear the flag to **trusted (`0`)**; otherwise it stays suspect.
+- Item-response failure branches also force the flag back to suspect after showing the relevant reason-mapped error message.
+- The UI/state routine is the only consumer. While the flag is `1`, its item-action branches are skipped: the F11/F12 action requests are only issued when the flag is `0`.
+
+Setting the flag to `1` does **not** show a message, log the player out, arm the cheat-report timer, or send a report. It simply keeps the flag in the untrusted/pending state until a later consistent item-list response clears it to `0`.
+
+So this flag is a per-session "is the client's item state currently trustworthy?" marker used during normal item synchronization, not a cheat verdict. It does not compare item IDs, it can be cleared again by a later consistent response, and setting it does not arm the cheat-report timer. The `0xF2` cross-check is the hard equality test between live memory, the server packet, and the lobby baseline; the secondary flag is the softer validity state consumed by the UI.
+
+## The `E9 41 F0 FF FF` / `EB F9` Bypass
+
+The inventory-integrity check can be neutralized with a two-byte patch at the boundary between the preceding opcode case and the `0xF2` case in the opcode dispatcher.
+
+The original layout is:
+
+```text
+E9 41 F0 FF FF     jmp shared_epilogue    ; tail of the preceding switch case
+8B 16              mov edx, [esi]         ; first instruction of the 0xF2 case
+```
+
+- The 5-byte `E9 41 F0 FF FF` is a near jump to the shared switch epilogue. That epilogue invokes the default opcode handler, which implements only a few opcodes and simply returns `0` for `0xF2`.
+- The next two bytes, `8B 16`, are the start of the `0xF2` case body: it reads the `0xF2` packet and proceeds into the three-way comparison.
+
+The bypass replaces only those two bytes:
+
+```text
+E9 41 F0 FF FF     jmp shared_epilogue    ; unchanged
+EB F9              jmp -7                 ; replaces 8B 16
+```
+
+Decoding `EB F9`:
+
+- `EB` is `JMP rel8` and `F9` is the signed displacement `-7`.
+- The jump instruction is 2 bytes long, so the next instruction pointer is 2 bytes past its start.
+- Adding `-7` lands 5 bytes back from that next pointer, which is the start of the existing `E9 41 F0 FF FF` jump.
+- Execution therefore re-enters the 5-byte jump, which transfers to the shared epilogue and the default opcode handler.
+
+Result: whenever the dispatcher receives opcode `0xF2`, the case body never runs. No client list is built, no three-way comparison occurs, no error popup is shown, the handler does not block the entry, and the report timer is never armed from this path. From the dispatcher's perspective the packet looks like an unhandled/default opcode, while the rest of the protocol and the `0xF2` packet parsing remain untouched.
+
+The displacement bytes after `E9` are build-specific. The stable search shape is a 5-byte near jump immediately followed by the two bytes that begin the `0xF2` case; the patch always replaces those two bytes with `EB F9`.
+
+## Practical Bypass Surface
+
+Every detector and its report/UI path live in client code, so each can be neutralized locally:
+
+- **Inventory check**: the two-byte `EB F9` patch described above skips the entire `0xF2` case.
+- **Speed check**: alter the ratio threshold, the sample interval, the consecutive-anomaly counter, or the detection response hook.
+- **Process scan**: make the scanner always return no match, or skip the 30-second scan gate.
+- **Window-title scan**: skip the scan branch, its window enumeration, or the title-comparison callback.
+- **Report path**: suppress the delayed [MSG_ID_CHEAT_REPORT_REQ](/en/server-research/protocol/game-rooms#msg_id_cheat_report_req) send in the periodic tick or the immediate send in the speed response.
+
+On the server side, `CheatCharLOG` only records what the client reports. If the server later validates the item list independently, a client-only patch removes the local warning and report but will not stop a server-side audit.
