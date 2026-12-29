@@ -1,0 +1,9 @@
+{
+  "title": "Server Research",
+  "defaultOpen": true,
+  "pages": [
+    "architecture",
+    "database",
+    "protocol"
+  ]
+}

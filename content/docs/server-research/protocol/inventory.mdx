@@ -1,0 +1,1242 @@
+---
+title: Inventory, Shop & Trade
+description: Inventory moves, shop, player trading, multi-inventory, cash items and item style messages.
+---
+
+<Callout type="warn" title="Version note">
+Message definitions come from the 1.9 client; server-side notes come from the leaked 1.6 server. `Supported version` lists the versions with evidence for each message; `Leaked 1.6 server behavior` is omitted for 1.9-only messages.
+</Callout>
+
+
+Inventory, shop, trade, cash-item and item-style messages handled by **LobbySvr**.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant L as LobbySvr
+  C->>L: MSG_ID_SHOP_ITEM_LIST_REQ
+  L-->>C: MSG_ID_SHOP_ITEM_LIST_ACK
+  C->>L: MSG_ID_SHOP_BUY_REQ
+  L-->>C: MSG_ID_SHOP_BUY_ACK
+  C->>L: MSG_ID_TRADE_INVITE_REQ
+  L-->>C: MSG_ID_SCREEN_ITEM_ACK
+  C->>L: MSG_ID_TRADE_INVITE_REPLY_REQ
+  L-->>C: MSG_ID_TRADE_OTHER_NAME_ACK
+  C->>L: MSG_ID_TRADE_MOVE_ITEM_REQ
+  L-->>C: MSG_ID_TRADE_MOVE_ITEM_ACK
+  C->>L: MSG_ID_TRADE_END_REQ
+  L-->>C: MSG_ID_TRADE_END_ACK
+  C->>L: MSG_ID_MULTI_INVEN_REQ
+  L-->>C: MSG_ID_MULTI_INVEN_ACK
+`}
+/>
+
+
+## Messages
+
+### MSG_ID_SHOP_ITEM_LIST_REQ
+
+**Numeric value:** `0x4301`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the shop item list for the given type/kind. Called from the shop screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nType` | int | int; shop item type category (matches `itembase.nType`). |
+| `nKind` | int | int; item kind within the type (matches `itembase.nKind`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns shop item rows in `MSG_ID_SHOP_ITEM_LIST_ACK` filtered by `nType`/`nKind`.
+
+`nType`: the leaked 1.6 server treats `nType == 4` as the wildcard that ignores `nKind`.
+
+**See also**
+
+- [MSG_ID_SHOP_ITEM_LIST_ACK](/en/server-research/protocol/inventory#msg_id_shop_item_list_ack)
+
+### MSG_ID_SHOP_ITEM_LIST_ACK
+
+**Numeric value:** `0x4302`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the shop screen, adds one shop item to the shop list.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nItemID` | int | int; shop item id. |
+| `nPItemID` | int | int; parent/cash item id (optional; defaults to 0 if absent). |
+| `nCashItem` | int | int; cash-item flag/value (`0` = normal, non-zero = cash item). |
+| `nKind` | int | int; item kind (optional; defaults to 0 if absent). |
+| `nPrice` | int | int; item price (non-negative). |
+| `nType` | int | int; item type category. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nPItemID`: omitted → 0.
+
+`nCashItem`: optional in the leaked 1.6 server.
+
+`nKind`: omitted when `nType == 4`.
+
+LobbySvr returns shop item rows in `MSG_ID_SHOP_ITEM_LIST_ACK` filtered by `nType`/`nKind`.
+
+**See also**
+
+- [MSG_ID_SHOP_ITEM_LIST_REQ](/en/server-research/protocol/inventory#msg_id_shop_item_list_req)
+
+### MSG_ID_SHOP_BUY_REQ
+
+**Numeric value:** `0x4303`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Buys a shop item. Called from the shop screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nItemID` | int | int; shop item id (`itembase.nID`). |
+| `nDStyle` | int | int; display/style id to buy. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server handles the purchase request; it reads `nItemID` only and sets/echoes the style server-side.
+
+**See also**
+
+- [MSG_ID_SHOP_BUY_ACK](/en/server-research/protocol/inventory#msg_id_shop_buy_ack)
+
+### MSG_ID_SHOP_BUY_ACK
+
+**Numeric value:** `0x4304`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shop purchase result.
+
+- Success reads `nItemIvenID`, `nItemID`, `nMoney` (64-bit), `nDStyle`, updates the character's money and refreshes the shop screen.
+- Failure maps `nReason` to the corresponding UI message: `0x11` = insufficient gold, `0x12` = inventory full, `0x23` = level/rank gate (uses `nMinExp`), `0x59` = shop rank restriction.
+
+**UI event / message**
+
+- `nReason == 0x11` → `金幣不足` ("Insufficient gold.")
+
+- `nReason == 0x12` → `道具視窗空間不足, 無法進行購買.` ("Inventory space insufficient; cannot purchase.")
+
+- `nReason == 0x23` → rank lookup formatted into `從%1!s!開始即可購買` ("Can purchase starting from %1!s! rank.")
+
+- `nReason == 0x59` → `目前的階級可以使用付費道具。從上等兵以上的階級才可使用商店所有功能` ("Paid items are usable at the current rank; all shop features require rank Private First Class or above.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nItemIvenID` | int | int; inventory slot/entry id receiving the item. |
+| `nItemID` | int | int; item id purchased. |
+| `nMoney` | int64 | int64; remaining money after purchase. |
+| `nDStyle` | int | int; display/style id passed to the shop refresh (optional; defaults to 0 if absent). |
+| `nReason` | int | int; `0x11` = insufficient gold, `0x12` = inventory full, `0x23` = rank/min-exp gate (uses `nMinExp`), `0x59` = rank/shop restriction message; other values = generic failure. |
+| `nMinExp` | int | int; required experience threshold when `nReason == 0x23`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server does not send `nDStyle`.
+
+**See also**
+
+- [MSG_ID_SHOP_BUY_REQ](/en/server-research/protocol/inventory#msg_id_shop_buy_req)
+
+### MSG_ID_SHOP_SELL_REQ
+
+**Numeric value:** `0x4305`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sells an inventory item. Called from the shop screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nItemIvenID` | int | int; inventory slot/entry id to sell (`0..21`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server handles the sell request.
+
+**See also**
+
+- [MSG_ID_SHOP_SELL_ACK](/en/server-research/protocol/inventory#msg_id_shop_sell_ack)
+
+### MSG_ID_SHOP_SELL_ACK
+
+**Numeric value:** `0x4306`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shop sell result.
+
+- Success reads `nMoney` (64-bit) and updates the character's money.
+- Failure maps `nReason`: `0x13` = equipment cannot be sold, `0x56` = option attached, `0x59` = rank restriction, `0x5d` = cash-purchased item.
+- Refreshes the shop screen.
+
+**UI event / message**
+
+- `nReason == 0x13` → `該裝備無法賣掉` ("That equipment cannot be sold.")
+
+- `nReason == 0x56` → `因目前是選項裝置狀態，所以無法販賣，請解除裝置後再販賣。` ("Cannot sell while an option is attached; detach it first.")
+
+- `nReason == 0x59` → same rank/shop restriction message as `MSG_ID_SHOP_BUY_ACK`.
+
+- `nReason == 0x5d` → `用現金購買的道具無法在商店販賣。` ("Cash-purchased items cannot be sold in the shop.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x13` = equipment cannot be sold, `0x56` = option attached (detach first), `0x59` = rank/shop restriction, `0x5d` = cash-purchased item cannot be sold; other values = generic. |
+| `nMoney` | int64 | int64; money after the sale. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server handles the sell request.
+
+**See also**
+
+- [MSG_ID_SHOP_SELL_REQ](/en/server-research/protocol/inventory#msg_id_shop_sell_req)
+
+### MSG_ID_TRADE_INVITE_REQ
+
+**Numeric value:** `0x4307`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sends or cancels a trade invitation to another player. `nCancel=0` sends the invite, `nCancel=1` cancels it. Reached from the base lobby command handler after the rank checks.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; trade target character name (1–10 chars). |
+| `nCancel` | flag | flag `{0, 1}`: `0` = send invite, `1` = cancel invite. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr forwards the trade invitation/cancel to the peer and sends `MSG_ID_SCREEN_ITEM_ACK`/`MSG_ID_SCREEN_CHAR_ACK` (plus `MSG_ID_TRADE_POPUP_CLOSE_ACK` as needed).
+
+**See also**
+
+- [MSG_ID_SCREEN_ITEM_ACK](/en/server-research/protocol/inventory#msg_id_screen_item_ack)
+- [MSG_ID_TRADE_OTHER_NAME_ACK](/en/server-research/protocol/inventory#msg_id_trade_other_name_ack) — once the partner is known
+
+### MSG_ID_SCREEN_ITEM_ACK
+
+**Numeric value:** `0x4308`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Forwards the message to the active lobby screen, which decides how to process it (trade invite/response display).
+
+**UI event / message**
+
+- None in the dispatcher; the active screen handles the message and its UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| Raw parser | — | No fields parsed by the dispatcher — the active lobby screen parses the message (screen-specific). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr forwards the trade invitation/cancel to the peer and sends `MSG_ID_SCREEN_ITEM_ACK`/`MSG_ID_SCREEN_CHAR_ACK` (plus `MSG_ID_TRADE_POPUP_CLOSE_ACK` as needed).
+
+**See also**
+
+- [MSG_ID_TRADE_INVITE_REQ](/en/server-research/protocol/inventory#msg_id_trade_invite_req)
+
+### MSG_ID_SCREEN_CHAR_ACK
+
+**Numeric value:** `0x4309`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Reads `chCharName` and passes it to the active lobby screen.
+
+**UI event / message**
+
+- None in the dispatcher; the active screen handles the message and its UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server sends `MSG_ID_SCREEN_CHAR_ACK` during the trade-invitation flow (together with `MSG_ID_SCREEN_ITEM_ACK`).
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_TRADE_INVITE_REPLY_REQ
+
+**Numeric value:** `0x430a`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Accepts or rejects an incoming trade invitation. Sent from the confirmation dialog showing `%1!s!` player wants to trade with you; accept?
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0, 1}`: `0` = reject the trade invitation, non-zero (`1`) = accept. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the trade-invite answer and sends `MSG_ID_TRADE_OTHER_NAME_ACK` / `MSG_ID_SCREEN_RAW_ACK`.
+
+**See also**
+
+- [MSG_ID_TRADE_OTHER_NAME_ACK](/en/server-research/protocol/inventory#msg_id_trade_other_name_ack)
+- the same numeric id also appears as the unrelated `MSG_ID_SCREEN_RAW_ACK` handler
+
+### MSG_ID_SCREEN_RAW_ACK
+
+**Numeric value:** `0x430a`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Forwards the raw message to the active lobby screen.
+
+**UI event / message**
+
+- None in the dispatcher; the active screen handles the message and its UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| Raw parser | — | No fields parsed by the dispatcher — the active lobby screen parses the message (screen-specific). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server sends `MSG_ID_SCREEN_RAW_ACK` after the trade-invite reply.
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_TRADE_OTHER_NAME_ACK
+
+**Numeric value:** `0x430b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Updates the trade partner name on the trade screen.
+
+- Reads `20`; if non-zero reads string `21` (clan/label text) and passes it with `chCharName` to the trade screen.
+- Dismisses the popup and closes/refreshes the trade screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; trade partner/character name. |
+| `20` | flag | flag `{0,1}`; whether the optional `21` string follows. |
+| `21` | string | string; optional clan/label text used when `20 != 0`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the trade-invite answer and sends `MSG_ID_TRADE_OTHER_NAME_ACK` / `MSG_ID_SCREEN_RAW_ACK`.
+
+**See also**
+
+- [MSG_ID_TRADE_INVITE_REPLY_REQ](/en/server-research/protocol/inventory#msg_id_trade_invite_reply_req)
+
+### MSG_ID_TRADE_CLOSE_REQ
+
+**Numeric value:** `0x430c`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Empty trade-window teardown request. Sent by the trade screen cleanup routine that resets the trade UI and selection fields.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server's LobbySvr handler is an empty no-op (no reply).
+
+**See also**
+
+- [MSG_ID_TRADE_POPUP_CLOSE_ACK](/en/server-research/protocol/inventory#msg_id_trade_popup_close_ack)
+
+### MSG_ID_TRADE_POPUP_CLOSE_REQ
+
+**Numeric value:** `0x430d`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Confirms leaving the trade window (empty request). Sent after the "Do you want to leave the trade window?" confirmation popup.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the popup close and replies with `MSG_ID_TRADE_POPUP_CLOSE_ACK`.
+
+**See also**
+
+- [MSG_ID_TRADE_POPUP_CLOSE_ACK](/en/server-research/protocol/inventory#msg_id_trade_popup_close_ack)
+
+### MSG_ID_TRADE_POPUP_CLOSE_ACK
+
+**Numeric value:** `0x430e`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Dismisses a pending UI dialog; if the current screen is the trade screen, resets/closes the trade operation.
+
+**UI event / message**
+
+- `%1!s!離開交易視窗` ("%1!s! left the trade window.")
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server's LobbySvr handler is an empty no-op (no reply).
+
+**See also**
+
+- [MSG_ID_TRADE_CLOSE_REQ](/en/server-research/protocol/inventory#msg_id_trade_close_req), [MSG_ID_TRADE_POPUP_CLOSE_REQ](/en/server-research/protocol/inventory#msg_id_trade_popup_close_req)
+
+### MSG_ID_TRADE_MOVE_ITEM_REQ
+
+**Numeric value:** `0x430f`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Moves an item/count into the trade window. Called from the trade screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nInvenCount` | int | int; inventory count/slot value (source inventory count). |
+| `nTradeCount` | int | int; amount moved into the trade window. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr updates the trade item/count and replies with `MSG_ID_TRADE_MOVE_ITEM_ACK` (also `MSG_ID_TRADE_END_ACK` when the trade ends).
+
+**See also**
+
+- [MSG_ID_TRADE_MOVE_ITEM_ACK](/en/server-research/protocol/inventory#msg_id_trade_move_item_ack)
+
+### MSG_ID_TRADE_MOVE_ITEM_ACK
+
+**Numeric value:** `0x4310`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of moving an item into the trade window.
+
+- On failure with `nReason == 0x5e`, shows the paid-item trade error.
+- On success and when the trade screen is active, parses `chCharName`, `nTradeItemID`, `nTradeCount`, `nReason`, `nResult` and updates the trade window.
+
+**UI event / message**
+
+- `nReason == 0x5e` → `付費道具無法進行交易。` ("Paid items cannot be traded.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x5e` = paid/cash item cannot be traded; other values = generic failure. |
+| `chCharName` | string | string; character/trade owner name. |
+| `nTradeItemID` | int | int; item id moved into the trade. |
+| `nTradeCount` | int | int; count of that item in the trade. |
+| `nInvenCount`, `nInvenItemID` | int | int. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nInvenCount`, `nInvenItemID`: optional inventory-side count/item id emitted by the leaked 1.6 server (not parsed by the 1.9 trade screen parser).
+
+LobbySvr updates the trade item/count and replies with `MSG_ID_TRADE_MOVE_ITEM_ACK` (also `MSG_ID_TRADE_END_ACK` when the trade ends).
+
+**See also**
+
+- [MSG_ID_TRADE_MOVE_ITEM_REQ](/en/server-research/protocol/inventory#msg_id_trade_move_item_req)
+
+### MSG_ID_TRADE_MOVE_MONEY_REQ
+
+**Numeric value:** `0x4311`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Moves money into the trade window. Sent from the trade screen; `nMoney` is sent as a 64-bit integer.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nMoney` | int64 | int64; amount of money to place in the trade (non-negative; server caps at the player's balance). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr updates the trade money and replies with `MSG_ID_TRADE_MOVE_MONEY_ACK` (also `MSG_ID_TRADE_END_ACK`).
+
+**See also**
+
+- [MSG_ID_TRADE_MOVE_MONEY_ACK](/en/server-research/protocol/inventory#msg_id_trade_move_money_ack)
+
+### MSG_ID_TRADE_MOVE_MONEY_ACK
+
+**Numeric value:** `0x4312`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the trade screen, parses `nResult`, `chCharName`, `nMoney` and updates the trade window's money display.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; result of the money move. |
+| `chCharName` | string | string; trading character name. |
+| `nMoney` | int64 | int64; money amount in the trade. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr updates the trade money and replies with `MSG_ID_TRADE_MOVE_MONEY_ACK` (also `MSG_ID_TRADE_END_ACK`).
+
+**See also**
+
+- [MSG_ID_TRADE_MOVE_MONEY_REQ](/en/server-research/protocol/inventory#msg_id_trade_move_money_req)
+
+### MSG_ID_TRADE_END_REQ
+
+**Numeric value:** `0x4313`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Toggles the trade confirmation / ends the trade. Two variants exist: `nCancel=0` and `nCancel=1`, sent from the trade screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nCancel` | flag | flag `{0, 1}`: `0` = confirm/end request, `1` = cancel/end request (toggled by the trade screen). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr ends/confirms the trade and replies with `MSG_ID_TRADE_END_ACK` (and `MSG_ID_TRADE_END_NOTIFY_ACK`).
+
+**See also**
+
+- [MSG_ID_TRADE_END_ACK](/en/server-research/protocol/inventory#msg_id_trade_end_ack)
+
+### MSG_ID_TRADE_END_ACK
+
+**Numeric value:** `0x4314`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the trade screen, reads `nResult` and `chCharName` to complete/cancel the trade window.
+
+**UI event / message**
+
+- `交易已被取消.` ("Trade was cancelled.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; result code for trade finalization (client shows `交易已被取消.` on cancel). |
+| `chCharName` | string | string; trade partner/character name. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr ends/confirms the trade and replies with `MSG_ID_TRADE_END_ACK` (and `MSG_ID_TRADE_END_NOTIFY_ACK`).
+
+**See also**
+
+- [MSG_ID_TRADE_END_REQ](/en/server-research/protocol/inventory#msg_id_trade_end_req)
+
+### MSG_ID_SHOP_ITEM_INFO_ACK
+
+**Numeric value:** `0x4316`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Reads `nItemID`, looks up the item in the item table, formats the obtained-item message using the item name, shows it, then refreshes the screen.
+
+**UI event / message**
+
+- `恭喜你!獲得%1!s!.` ("Congratulations! You obtained %1!s!.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nItemID` | int | int; item id used for the item-name lookup (`恭喜你!獲得%1!s!.`). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_TRADE_END_NOTIFY_ACK
+
+**Numeric value:** `0x431a`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the trade screen (if active), finalizes/clears the trade UI with no parsed fields.
+
+**UI event / message**
+
+- `請再次確認您與對方的交易內容. 如果正確請按確認，不正常請按取消鍵` ("Please confirm the trade contents; press OK if correct, Cancel if not.")
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server sends `MSG_ID_TRADE_END_NOTIFY_ACK` together with the `MSG_ID_TRADE_END_ACK` reply for `MSG_ID_TRADE_END_REQ`.
+
+**See also**
+
+- [MSG_ID_TRADE_CONFIRM_REQ](/en/server-research/protocol/inventory#msg_id_trade_confirm_req)
+
+### MSG_ID_TRADE_CONFIRM_REQ
+
+**Numeric value:** `0x431b`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Answers the trade confirmation dialog with `nResult` and `nCancel`. If `nResult == 1` the client shows "waiting for the other party to confirm".
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0, 1}`: confirmation answer (`1` = confirmed; client waits for the partner's confirmation). |
+| `nCancel` | flag | flag `{0, 1}`: cancel flag. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr finalises the confirmed trade and replies with the trade-end messages (the leaked 1.6 server's numbering differs from the 1.9 `MSG_ID_TRADE_CONFIRM_REQ`).
+
+**See also**
+
+- [MSG_ID_TRADE_END_NOTIFY_ACK](/en/server-research/protocol/inventory#msg_id_trade_end_notify_ack) — prompt answered by this request (no inbound handler for the confirm reply is present in 1.9)
+
+### MSG_ID_MULTI_INVEN_REQ
+
+**Numeric value:** `0x431d`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the multi-inventory weapon lists (primary/secondary/throwing). Called throughout inventory, shop, trade and weapon screens to refresh multi-inventory state.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns multi-inventory weapon slots in `MSG_ID_MULTI_INVEN_ACK`.
+
+**See also**
+
+- [MSG_ID_MULTI_INVEN_ACK](/en/server-research/protocol/inventory#msg_id_multi_inven_ack)
+
+### MSG_ID_MULTI_INVEN_ACK
+
+**Numeric value:** `0x431e`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Rebuilds the multi-inventory weapon-slot lists. The slot categories are `P` (primary), `S` (secondary), and `T` (throwing).
+
+- Reads `nResult`, `nReason`, then the three counts `nPWp`, `nSWp`, `nTWp`.
+- Adds each category separator/id (`0`, `1`, `3`) and then loops through the indexed `nPWpSn%02d`, `nSWpSn%02d`, `nTWpSn%02d` item IDs.
+- Refreshes the current inventory/item screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; must be non-zero to process. |
+| `nReason` | int | int; ignored by the client. |
+| `nPWp` | int | int; number of primary-weapon entries. |
+| `nSWp` | int | int; number of secondary-weapon entries. |
+| `nTWp` | int | int; number of throwing-weapon entries. |
+| `nPWpSn%02d` | int | int; primary weapon item id at zero-based two-digit index `%02d` (`00`..`nPWp-1`). |
+| `nSWpSn%02d` | int | int; secondary weapon item id at index `%02d`. |
+| `nTWpSn%02d` | int | int; throwing weapon item id at index `%02d`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns multi-inventory weapon slots in `MSG_ID_MULTI_INVEN_ACK`.
+
+**See also**
+
+- [MSG_ID_MULTI_INVEN_REQ](/en/server-research/protocol/inventory#msg_id_multi_inven_req)
+
+### MSG_ID_INVEN_SET_ORDER_REQ
+
+**Numeric value:** `0x431f`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Assigns a multi-inventory set/order to a slot. Called from inventory and trade screen handlers.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nSlotID` | int | int; inventory slot id (`0..21`). |
+| `nSet` | int | int; multi-inventory set number. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the set/order assignment and replies with `MSG_ID_INVEN_SET_ORDER_ACK`.
+
+The leaked 1.6 server rejects with `nReason 0x45`/`0x46`/`0x47`; the client maps `0x47` to `同樣的裝備無法重複武裝` and `0x5c` to `因為階級不符，所以無法使用多種武器裝置`.
+
+**See also**
+
+- [MSG_ID_INVEN_SET_ORDER_ACK](/en/server-research/protocol/inventory#msg_id_inven_set_order_ack)
+
+### MSG_ID_INVEN_SET_ORDER_ACK
+
+**Numeric value:** `0x4320`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of assigning a slot's set/order.
+
+- On failure with `nReason == 0x47`, shows the duplicate-equipment error; with `nReason == 0x5c`, shows the rank-mismatch error.
+- On success reads `nSlotID`, `nSet`, `nOrder` and updates the active inventory screen.
+
+**UI event / message**
+
+- `nReason == 0x47` → `同樣的裝備無法重複武裝`
+
+- `nReason == 0x5c` → `因為階級不符，所以無法使用多種武器裝置` ("Rank mismatch; multi-weapon equipment cannot be used.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x47` → `同樣的裝備無法重複武裝`, `0x5c` → `因為階級不符，所以無法使用多種武器裝置`; other values = generic. |
+| `nSlotID` | int | int; inventory slot id. |
+| `nSet` | int | int; set number. |
+| `nOrder` | int | int; ordering value. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the set/order assignment and replies with `MSG_ID_INVEN_SET_ORDER_ACK`.
+
+**See also**
+
+- [MSG_ID_INVEN_SET_ORDER_REQ](/en/server-research/protocol/inventory#msg_id_inven_set_order_req)
+
+### MSG_ID_CASH_ITEM_LIST_REQ
+
+**Numeric value:** `0x4321`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the cash-item inventory (empty request; the ACK is a paged sequence). Called from the base lobby command handler and inventory screens.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CASH_ITEM_ACK](/en/server-research/protocol/inventory#msg_id_cash_item_ack)
+- the same numeric id also appears as the unrelated inbound `MSG_ID_MONEY_NOTIFY_ACK` push
+
+### MSG_ID_MONEY_NOTIFY_ACK
+
+**Numeric value:** `0x4321`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Reads `nMoney` as text, formats the currency-charged notice with it, then dispatches a popup message.
+
+**UI event / message**
+
+- `%1!s!遊戲幣已儲值.` ("%1!s! game currency has been charged.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nMoney` | int | int; money value shown in the `%1!s!遊戲幣已儲值.` message (parsed as a 32-bit int). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_CASH_ITEM_ACK
+
+**Numeric value:** `0x4322`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Paged cash-inventory response. The client keeps a page accumulator across packets:
+
+- A response with `nListNum < 1` advances the page counter; otherwise resets page state and stores `nListNum`.
+- Processes one entry (`nItemID`, `nPItemIndex`, `nItemAV`, `nItemRt`).
+- When `nEndFlag != 0`, ends the page sequence, closes the page-loading UI, and refreshes the active lobby/item screen.
+
+**UI event / message**
+
+- Page start → `正在接收付費道具資料，請稍等。` ("Receiving paid-item data; please wait.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nListNum` | int | int; `0` advances the page accumulator, `>0` marks a new list page. |
+| `nItemID` | int | int; cash item id. |
+| `nPItemIndex` | int | int; parent/shop item index. |
+| `nItemAV` | int | int; item availability/duration value. |
+| `nItemRt` | int | int; item rate/right value. |
+| `nEndFlag` | flag | flag `{0,1}`; non-zero marks the final entry/page of the cash list. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CASH_ITEM_LIST_REQ](/en/server-research/protocol/inventory#msg_id_cash_item_list_req)
+
+### MSG_ID_CASH_ITEM_USE_REQ
+
+**Numeric value:** `0x4323`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Uses a cash item/option. Called from the base lobby command handler.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nPItemIndex` | int | int; parent/cash item index. |
+| `nDSStyle` | int | int; display style id (same value space as `nDStyle`). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CASH_ITEM_USE_ACK](/en/server-research/protocol/inventory#msg_id_cash_item_use_ack)
+
+### MSG_ID_CASH_ITEM_USE_ACK
+
+**Numeric value:** `0x4324`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shows the result of using a cash item. Success shows the used-item message with the stored item name; failure maps `nReason` to the messages listed below.
+
+**UI event / message**
+
+- Success → `使用%1!s!。(若是像槍技一樣是裝置道具時，請置道具視窗確認。)` ("Used %1!s!. (If it is an equip item like a gun skill, confirm it in the inventory window.)")
+
+- `nReason == 0x5f` → `使用請求失敗，請重新試一次。` ("Use request failed; please try again.")
+
+- `nReason == 0x60` → `該道具不存在，請確認後使用。` ("The item does not exist; check and try again.")
+
+- `nReason == 0x61` → `目前正在使用具有相同效果的道具。` ("An item with the same effect is currently in use.")
+
+- `nReason == 0x62` → `因為道具視窗已滿，所以無法使用道具。` ("Item window is full; cannot use the item.")
+
+- `nReason == 0x63` → `無法使用與目前相同顏色的變更髮型顏色道具。` ("Cannot use the same hair-color change item as the current one.")
+
+- `nReason == 0x64` → `該道具與階級不符。` ("That item does not match your rank.")
+
+- `nReason == 0x65` → `您目前沒有可以做初始化的技能。` ("You have no skill that can be reset.")
+
+- `nReason == 0x66` → `變更國家失敗，請重新變更。` ("Nation change failed; please try again.")
+
+- `nReason == 0x67` → `因為性別不符，所以無法使用。` ("Cannot use due to gender mismatch.")
+
+- `nReason == 0x68` → `已加入軍團的角色無法變更國家。` ("Characters in a clan cannot change nation.")
+
+- `nReason == 0x69` → `因為性別不符，所以無法使用。` ("Cannot use due to gender mismatch.")
+
+- `nReason == 0x6a` → `無法使用其他國家的服裝，請變更國家後使用。` ("Cannot use another nation's clothing; change nation first.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; client maps `0x5f`..`0x6a` (and `100` per the screen handler) to individual messages: `0x5f` request failed, `0x60` item does not exist, `0x61` same-effect item active, `0x62` inventory full, `0x63` same hair colour, `0x64` rank mismatch, `0x65` no resettable skill, `0x66` nation change failed, `0x67` gender mismatch, `0x68` clan blocks nation change, `0x69` gender mismatch, `0x6a` other-nation clothing. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CASH_ITEM_USE_REQ](/en/server-research/protocol/inventory#msg_id_cash_item_use_req)
+
+### MSG_ID_ITEM_USE_HINT_ACK
+
+**Numeric value:** `0x4325`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Reads `nItemID`, looks up the item name, formats the paid-item-window hint with the item name, and dispatches a UI message.
+
+**UI event / message**
+
+- `在付費道具視窗中已新增%1!s!道具，請置付費道具視窗確認及使用。` ("Added item %1!s! to the paid-item window; check and use it there.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nItemID` | int | int; item id whose display name is used. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_ITEM_USE_HINT2_ACK
+
+**Numeric value:** `0x4326`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Same as `MSG_ID_ITEM_USE_HINT_ACK` but formats the item-expiration notice.
+
+**UI event / message**
+
+- `%1!s!使用期限已到。` ("%1!s! expiration time reached.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nItemID` | int | int; item id whose display name is used. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_ITEM_STYLE_APPLY_REQ
+
+**Numeric value:** `0x4327`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Applies a display style to an inventory slot. Called from the base lobby command handler.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nSlotID` | int | int; target inventory slot id (`0..21`). |
+| `nDStyle` | int | int; display style id. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_ITEM_STYLE_APPLY_ACK](/en/server-research/protocol/inventory#msg_id_item_style_apply_ack)
+
+### MSG_ID_ITEM_STYLE_APPLY_ACK
+
+**Numeric value:** `0x4328`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of applying an item style/attachment.
+
+- Failure reads `nReason` and does nothing else.
+- Success applies the display style to the slot and refreshes item state.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `nSlotID` | int | int; target inventory slot id. |
+| `nDStyle` | int | int; display style id applied. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_ITEM_STYLE_APPLY_REQ](/en/server-research/protocol/inventory#msg_id_item_style_apply_req)

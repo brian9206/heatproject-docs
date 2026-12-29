@@ -1,0 +1,143 @@
+---
+title: DoobicServer
+description: Game-server wrapper logic, configuration, engine hosting, control connections, reporting and lifecycle.
+---
+
+<Callout type="warn" title="Version note">
+  This page is based on the 1.6 server side leaked in 2004. 1.9 never had a publicly leaked server side, but its architecture should be similar to 1.6.
+</Callout>
+
+**DoobicServer** is the application-layer wrapper for a HEAT Project game server. The actual game server — player connections, transport, maps, rounds and gameplay logic — is hosted by the **LithTech Jupiter server engine** loaded from `server.dll`. DoobicServer owns the process lifecycle, engine setup, and the two control/reporting links to **LaunchSvr** and **LobbySvr**.
+
+## Role and boundaries
+
+| Component | Role |
+| --- | --- |
+| DoobicServer process | Hidden MFC dialog process; parses configuration, starts and ticks the engine, runs timers, and manages the LaunchSvr and LobbySvr connections |
+| Server engine (`server.dll`) | LithTech Jupiter server; owns the game port, network transport, resource archives, frame updates and server-side game module callbacks |
+| LaunchSvr (`127.0.0.1:5001`) | Starts each DoobicServer instance and tracks its registration, heartbeat and termination request |
+| LobbySvr (`LobbySvrAddress:LobbySvrPort`, default `127.000.000.1:15003`) | Receives game-server ready, player join/leave, experience, rank, team and clan-match reports |
+
+DoobicServer has **no listening socket of its own**. Player traffic on the game port is handled by the engine, and all persistence is performed by LobbySvr against `heatsvr`; DoobicServer never accesses the database directly.
+
+## Startup and configuration
+
+LaunchSvr starts DoobicServer with a single command line that describes the server instance:
+
+```text
+DoobicServer.exe -h<HostName> -p<LobbyAddress> -s<ServerID> -r<MaxRounds>
+  -g<MaxPlayers> -m<MapIndex> -t<Port> -l<LobbyPort> -k<MaxKillNum>
+  -a<AutoBalance> -w<TeamSwap> -f<FriendlyFire> -c<ClanMatch>
+```
+
+Each token is `-<letter><value>`. The parsed values are kept as the server's runtime configuration and are passed to the engine or used when reporting to LobbySvr.
+
+| Argument | Meaning | Default |
+| --- | --- | --- |
+| `-h` | Host name | `Test` |
+| `-p` | LobbySvr address | `127.000.000.1` |
+| `-s` | Server id (`nGSID`) | `1` |
+| `-r` | Maximum rounds | `5` |
+| `-g` | Maximum players | `24` |
+| `-m` | Map index | `0` |
+| `-t` | Game port | `27888` |
+| `-l` | LobbySvr port | `15003` |
+| `-k` | Maximum kill count | `20` |
+| `-a` | Auto balance | `0` |
+| `-w` | Team swap | `0` |
+| `-f` | Friendly fire | `0` |
+| `-c` | Clan match | `0` |
+
+DoobicServer also reads `.\server.cfg`, section `[Server]`:
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `Delay` | `40` ms | Engine tick interval |
+| `LockServerFPS` | `1` | Engine frame-rate lock setting |
+| `ServerFPS` | `100` | Engine server frame rate |
+| `ServerBandwidth` | `1048276` | Engine server bandwidth target |
+| `ClientBandwidth` | `262144` | Engine client bandwidth target |
+
+The LaunchSvr address is hard-coded to `127.0.0.1:5001`; the LobbySvr address and port come from `-p` and `-l`.
+
+## Startup flow
+
+1. Parse the command line and `server.cfg`.
+2. Connect to LaunchSvr and register the server window and server id with `0x3012`. A LaunchSvr connection failure is logged but does not stop startup.
+3. Load `server.dll`, create the engine server instance, install the engine callback object, load `autoexec.cfg`, add the game resource archives, initialize the network transport, and pass the server info (host name, port, max players, map) to the engine.
+4. Read back the engine's bound local address and port; the bound port is the one later announced to LobbySvr.
+5. Start the engine tick loop and the LaunchSvr heartbeat loop, set the engine bandwidth/FPS console variables, and arm the no-player watchdog.
+6. When the engine reports that the server is ready, connect to LobbySvr and send `0x3009` with the server id and bound game port. A 3-second wait precedes the ready message.
+
+## Engine hosting
+
+DoobicServer loads `server.dll` and creates one engine server instance, then drives it through the engine's server-shell interface:
+
+- **Callback binding** — registers DoobicServer's `IServerApp` callback object so the engine/game module can send gameplay commands and console output back to the wrapper.
+- **Resources** — loads `autoexec.cfg` and adds the 28 resource archives under `game\*.rez` (weapons, maps, textures, sounds, models, effects, classes, characters, attributes, and related assets).
+- **Network transport** — initializes the engine network subsystem, enumerates transport drivers, and selects the first usable driver.
+- **Server identity** — passes a 48-byte server-info blob and the server info structure (port, max players, host name) to the engine; the game module can read the blob back.
+- **Address discovery** — queries the engine's bound address twice: once for the dialog title/status text and once to store the local address and update the actual bound port used in LobbySvr reports.
+- **Engine tick** — calls the engine frame update every `Delay` ms inside a critical section. If a tick reports failure, DoobicServer reads and logs the engine's last error text.
+- **Console variables** — sets `LockServerFPS`, `ServerFPS`, `BandWidthTargetClient` and `BandWidthTargetServer` through the engine console-string interface.
+
+The tick loop stops when the engine shell pointer is cleared during shutdown or when the shutdown event is signaled.
+
+## Control connections
+
+Both connections are client-side TCP sockets using the CMsg frame format.
+
+| Connection | Target | Purpose | Messages |
+| --- | --- | --- | --- |
+| LaunchSvr connection | `127.0.0.1:5001` | Registration, liveness and shutdown | `0x3012` register, `0x3014` heartbeat every 10 s, `0x3013` kill request |
+| LobbySvr connection | `config.LobbySvrAddress:config.LobbySvrPort` | Game-server status and match reporting | `0x3009` ready, `0x300a` enter, `0x300c` exit, `0x300d` terminate, `0x3010` experience update, `0x301f` team change, `0x3022` rank update, `0x3023` clan result |
+
+Each connection runs a worker thread that waits on socket events and dispatches read, connect, close and write notifications. Received bytes are assembled into frames, parsed as key/value text messages, and discarded; in the shipped 2004 services neither LaunchSvr nor LobbySvr sends TCP replies on these connections, so the meaningful inbound event is connection close or reset.
+
+When the LobbySvr connection drops, the dialog receives a disconnect notification and reconnects the LobbySvr socket and reader thread unless shutdown has already been requested. The reconnect does **not** send `0x3009` again. A LaunchSvr disconnect is logged; there is no heartbeat re-registration path.
+
+## Engine callback and command channel
+
+The engine/game module communicates with DoobicServer through a five-method callback interface:
+
+- **Slot 0 — gameplay command:** a text line whose first byte selects one of eight commands; the remaining fields are whitespace-separated strings and integers.
+- **Slot 1 — console output:** a text line from the engine; lines beginning with `World ended` trigger shutdown.
+- **Slot 2 — float query:** returns `0.0`.
+- **Slot 3 — notification:** no-op.
+- **Slot 4 — integer query:** returns `0`.
+
+The slot-0 command table:
+
+| Command byte | Fields | Effect |
+| --- | --- | --- |
+| `1` | none | Begin shutdown: stop engine ticks, send `0x300d` to LobbySvr, and start the shutdown timers |
+| `2` | none | Ignored |
+| `3` | `chCharName` | Player entered the game: cancel the no-player watchdog, send `0x300a` to LobbySvr, and log the enter event |
+| `4` | `chCharName`, `nExp`, `nKill`, `nDead`, `nRoundPnt`, `nKillExp`, `nMoney`, `nGameEnd` | Player left the game: send `0x300c` then `0x3010` to LobbySvr; `nRoundPnt` and `nKillExp` are logged but not forwarded |
+| `5` | one integer flag | Install the connection-notification window hook, connect to LobbySvr, and send `0x3009` with the server id and bound game port |
+| `6` | `chCharName`, `nTeam` | Send `0x301f` team change to LobbySvr |
+| `7` | `chCharName`, `nHeadShot`, `nFirstKill`, `nFirstDeath`, `nDoubleKill`, `nMultiKill`, `nUnbelievable`, `nWinCount`, `nLoseCount`, `nBombPlanted`, `nBombDefused`, `nSuicideTimes`, `nTeamKill` | Send `0x3022` rank update to LobbySvr; the outbound field order places the bomb fields before win/lose |
+| `8` | `nWinClan`, `nIsDeuce`, `nNoMannerClan`, `nHostMisComp`, `nHostKill`, `nHostDeath`, `nGuestMisComp`, `nGuestKill`, `nGuestDeath` | Compute `nStat` (`0` when the first field is `1` or `2`, otherwise `1`) and send `0x3023` clan result to LobbySvr |
+
+Strings in engine commands are converted from the process ANSI code page to UTF-16 before being placed in LobbySvr messages. Numeric fields are decimal ASCII tokens.
+
+The LobbySvr messages, field layouts, and related LaunchSvr control messages are documented on the [DoobicServer messages](/en/server-research/protocol/doobic-server) page.
+
+## Lifecycle and shutdown
+
+DoobicServer arms three lifecycle timers:
+
+| Timer | Delay | Trigger and action |
+| --- | --- | --- |
+| No-player watchdog | 120 s from startup | If no player has entered the game (`EnterGame`), call the kill path: send `0x3013` to LaunchSvr and exit |
+| Lobby termination grace | 20 s after `0x300d` | Call the kill path: send `0x3013` to LaunchSvr and arm the final exit timer |
+| Final exit | 120 s after `0x3013` | Terminate the process and exit |
+
+Shutdown begins when the engine sends command `1`, the console logs a line starting with `World ended`, the dialog is cancelled, or the dialog is destroyed. The shutdown sequence is:
+
+1. Stop the engine tick loop.
+2. If the LobbySvr connection is live and shutdown has not already been requested, send `0x300d` to LobbySvr and arm the 20-second timer.
+3. After 20 seconds, if the LaunchSvr connection is live and networking is enabled, send `0x3013` to LaunchSvr and arm the 120-second exit timer. If LaunchSvr is not connected (or networking is disabled), exit immediately.
+4. When LaunchSvr receives `0x3013` (or LobbySvr sends it `0x300e`), LaunchSvr terminates the DoobicServer process; the native timers act as a fallback.
+
+On shutdown or engine failure, DoobicServer stops and joins the worker threads, clears the engine's app handler, calls the engine's delete-server entry point, and releases the critical section. The shutdown flag prevents the LobbySvr reconnect path from firing during termination.

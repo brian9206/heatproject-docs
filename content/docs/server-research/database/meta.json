@@ -1,7 +1,8 @@
 {
   "title": "Database",
+  "defaultOpen": true,
   "pages": [
-    "index",
+    "overview",
     "authsvr",
     "heatsvr-characters",
     "heatsvr-social-ranking",

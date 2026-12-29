@@ -1,0 +1,195 @@
+---
+title: Protocol Overview
+description: Message envelope, send/receive paths, connection flows, message families and shared field domains.
+---
+
+<Callout type="warn" title="Version note">
+  Message definitions come from the 1.9 client. Server-side behaviour is reconstructed from the leaked 1.6 server. 1.9 never had a publicly leaked server side; the two versions share the same text key/value protocol but differ in some keys and version checks.
+</Callout>
+
+The client and server exchange short **text key/value TCP messages**. Every message carries a 32-bit command id, a 32-bit byte length, and a payload of space-separated `key value` tokens in UTF-16LE. Outbound messages are built by the game client shell; received messages are dispatched by command id to the client's global message handler table.
+
+## Framing
+
+```text
++----------------+----------------+----------------------------------+
+| cmdId (int32)  | byteLen (int32)| UTF-16LE key/value payload       |
+| 4 bytes        | 4 bytes        | byteLen bytes, NUL-terminated    |
++----------------+----------------+----------------------------------+
+```
+
+- **`cmdId`** — the numeric message id documented on every message page (identified by its `MSG_ID_*` name, with the numeric value listed in the message section).
+- **`byteLen`** — length in bytes of the UTF-16LE text payload (`wcslen * 2`); the total packet size is `byteLen + 8`.
+- **Payload** — space-separated alternating tokens, for example `nResult 1 nReason 0 chCharName test`. Keys are ASCII names; values are decimal integers, 64-bit decimal integers (`nMoney`), or text strings.
+- **Size limit** — the request serialiser refuses to send a payload larger than 4096 bytes.
+- **String values** — payload strings have no length prefix. Because the parser splits tokens on spaces, a value cannot contain spaces unless the client encodes them.
+
+### Sending a request (client → server)
+
+1. The client creates a message object, sets the command id, and appends fields in the order they are defined for that message.
+2. Three append helpers emit the tokens:
+   - string key/value (`chUserID`, `chMsg`, ...);
+   - integer key/value (decimal format);
+   - 64-bit key/value (`nMoney`, decimal 64-bit format).
+3. The serialiser writes the queued key/value pairs as space-separated UTF-16LE text, prepends `cmdId` and `byteLen`, and records the total send size.
+4. The packet is sent over the TCP socket. Callers log `__ERROR__ Fail to request for the ...` on a negative return. On a transient send error the send loop retries after 100 ms.
+
+### Receiving a response or server push (server → client)
+
+1. When a packet arrives, the network layer notifies the game window and hands over the packet buffer.
+2. The client shell parses:
+   - `int32 cmdId`
+   - `int32 byteLen`
+   - `byteLen` bytes of UTF-16LE key/value text, NUL-terminated
+3. The text is split into space-separated alternating key/value tokens. Handlers read values by name, then convert them to integers as needed.
+4. `cmdId` selects the message handler documented in this section; the packet buffer is freed after parsing. Unknown command ids are ignored.
+
+## Message naming and direction
+
+- **`MSG_ID_*_REQ`** — requests sent by the 1.9 client to **AuthSvr** or **LobbySvr** (or, in the DoobicServer section, internal server-to-server messages). Each message section lists its **`Direction`**.
+- **`MSG_ID_*_ACK`** — responses or server-initiated pushes handled by the client. Some have no matching client request (server push).
+- Where a numeric id is used in both directions for unrelated messages (for example `MSG_ID_CHAT_MSG_REQ`/`MSG_ID_CHAT_MSG_ACK`, `MSG_ID_WHISPER_MSG_REQ`/`MSG_ID_WHISPER_MSG_ACK`, `MSG_ID_SHOUT_MSG_REQ`/`MSG_ID_SHOUT_MSG_ACK`, `MSG_ID_CLAN_CHAT_REQ`/`MSG_ID_CLAN_CHAT_ACK`, `MSG_ID_TRADE_INVITE_REPLY_REQ`/`MSG_ID_SCREEN_RAW_ACK`, and `MSG_ID_CASH_ITEM_LIST_REQ`/`MSG_ID_MONEY_NOTIFY_ACK`), both directions are documented as separate message sections.
+- **`Supported version`** lists `1.6` when the leaked 1.6 server has a handler, emitter or reply, and `1.9` when the 1.9 client provides a builder or handler. **`Leaked 1.6 server behavior`** is omitted for 1.9-only messages.
+
+## Message exchange flows
+
+The diagrams below illustrate the main request/response flows. Every message name in the diagrams links to its page section.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant A as AuthSvr
+  participant L as LobbySvr
+  participant G as Game Server
+  C->>A: MSG_ID_LOGIN_AUTH_REQ
+  A-->>C: MSG_ID_LOGIN_AUTH_ACK
+  C->>A: MSG_ID_LOBBY_LIST_INFO_REQ
+  A-->>C: MSG_ID_LOBBY_LIST_INFO_ACK
+  C->>L: MSG_ID_LOBBY_AUTH_REQ
+  L-->>C: MSG_ID_LOBBY_AUTH_ACK
+  C->>L: MSG_ID_CHAR_LIST_REQ
+  L-->>C: MSG_ID_CHAR_LIST_ACK
+  C->>L: MSG_ID_SELECT_CHAR_REQ
+  L-->>C: MSG_ID_SELECT_CHAR_ACK
+  C->>L: MSG_ID_CHAR_INFO_REQ
+  L-->>C: MSG_ID_CHAR_INFO_ACK
+  C->>L: MSG_ID_CHANNEL_INFO_REQ
+  L-->>C: MSG_ID_CHANNEL_INFO_ACK
+  C->>L: MSG_ID_CHANNEL_JOIN_REQ
+  L-->>C: MSG_ID_CHANNEL_JOIN_ACK
+  C->>L: MSG_ID_GAME_ROOM_LIST_REQ
+  L-->>C: MSG_ID_GAME_ROOM_LIST_ACK
+  C->>L: MSG_ID_GAME_ROOM_JOIN_REQ
+  L-->>C: MSG_ID_GAME_ROOM_JOIN_ACK
+  L-->>C: MSG_ID_WAITING_ROOM_INFO_ACK
+  C->>L: MSG_ID_READY_STATE_REQ
+  L-->>C: MSG_ID_READY_STATE_ACK
+  C->>L: MSG_ID_START_GAME_REQ
+  L-->>C: MSG_ID_START_GAME_ACK
+  L-->>C: MSG_ID_GAME_SERVER_ADDR_ACK
+  C->>L: MSG_ID_GAME_ENTER_REQ
+  L-->>C: MSG_ID_GAME_ENTER_ACK
+  C->>G: connect to chGameIP / nPort
+  C->>L: MSG_ID_LOGOUT_REQ
+  L-->>C: MSG_ID_LOGOUT_ACK
+`}
+/>
+
+## Message families
+
+Messages are split across pages by protocol area. Every message section uses its `MSG_ID_*` name as the title; the numeric id appears in the section content.
+
+| Page | Hex range | Contents |
+| --- | --- | --- |
+| [Authentication & Lobby Selection](/en/server-research/protocol/auth) | `0x30xx`, `0x41xx` | Login, lobby list, lobby authentication, status, keepalive, user count |
+| [Characters & Social](/en/server-research/protocol/characters) | `0x42xx` | Character list/select/create/info, items, medals, ranking, friends, storage, integrity check |
+| [Inventory, Shop & Trade](/en/server-research/protocol/inventory) | `0x43xx` | Shop, trade, multi-inventory, cash items, item styles |
+| [Skills](/en/server-research/protocol/skills) | `0x44xx` | Skill list, select, hotkey, passive, swap |
+| [Clans](/en/server-research/protocol/clan) | `0x45xx` | Clan info, create, list, members, join, rank, management |
+| [Channels, Chat & Notices](/en/server-research/protocol/channels) | `0x46xx` | Channel, chat, whisper, shout, clan chat, announcements, notices |
+| [Game Rooms, Waiting Room & Match](/en/server-research/protocol/game-rooms) | `0x47xx` | Game rooms, waiting room, team, ready, start, game server address, logout/exit |
+| [DoobicServer Messages](/en/server-research/protocol/doobic-server) | `0x30xx` | DoobicServer ↔ LaunchSvr/LobbySvr registration, heartbeat, player events, results and termination |
+
+## Shared field conventions
+
+- **Fields table** — each message section lists fields in send/parse order. `Type` is `int`, `int64`, `string`, `flag`, or `—` when the field is not a regular typed token. `Possible values / description` gives the accepted domain and meaning.
+- **`nResult`** — integer status. `0` = failure/error; non-zero (normally `1`) = success, unless a section states otherwise. Most handlers treat `0` as failure; a few only test `!= 0`.
+- **`nReason`** — integer error/reason code. `0` = no error; meaningful when `nResult == 0`. Each section lists reason values the client special-cases; other non-zero values are generic failures.
+- **`nListNum` / `nCount`** — non-negative count of following indexed entries. Indexed tokens use a printf-style suffix, normally zero-based (`nItemID0`, `nItemID1`, ...); multi-inventory weapon slots use zero-padded two-digit suffixes (`nPWpSn00`, ...).
+- **Packed numeric tokens (`00`, `01`, ...)** — positional fields for large row structs (friend rows, clan rows, room rows, waiting-room slots). The leaked 1.6 server emits fixed field numbers and the client copies them into list rows.
+- **Strings** — all string fields are UTF-16LE text. Numeric fields are parsed from decimal text; `nMoney` and other money fields use 64-bit parsing. A missing token reads as `0`.
+- **Client-enforced string limits** — character name `chCharName` 1–10 characters; room name `chGameName` 1–15 characters; other name/message strings are any non-empty UTF-16 string on the client side.
+- **Localized UI messages** — message sections quote the client's localized UI text (Traditional Chinese) where a protocol condition triggers a user-visible message. `%1!s!` / `%1!d!` are placeholders filled with field values.
+
+### Field value domains (shared reference)
+
+| Field | Type | Possible values / domain |
+| --- | --- | --- |
+| `nResult` | int | `0` = failure; non-zero (`1`) = success (see per-message exceptions) |
+| `nReason` | int | `0` = no error; per-message codes; other non-zero values = generic failure |
+| `nNationType` | int | `1` = Kronoc, `2` = Cinor; `0` only as "unset" on the create screen (create refuses `0`); client displays `== 1` as Kronoc, anything else as Cinor |
+| `nSexType` | int | `0` / `1` (two-state create-screen selector; protocol does not pin which number is which gender) |
+| `nHeadType`, `nFaceType`, `nHairType`, `nBodyType` | int | appearance-option id selected on the create screen; stored and echoed as-is |
+| `nClasstTnkl` | int | class/type identifier supplied by the server (`charmain.nclass`) |
+| `nClassLvTnkl` | int | class level supplied by the server (`charmain.nclasslevel`) |
+| `nRP` | int | `0` = normal level progression from `nExp`; `1`..`4` = special class level (`14+nRP` = 15..18); values `>4` clamped to `1` |
+| `nExp` | int | non-negative experience; level derived from client threshold table (max level 18) |
+| `nRank` | int | message-specific: character rank position, ranked row position, clan rank |
+| `nKillNum`, `nDeadNum` | int | non-negative totals (kills / deaths) |
+| `nTotalRankNum` | int | total ranked population / rank count |
+| `nRemSkillSel`, `nRemSkillpt`, `nRemainSkillPoint` | int | non-negative remaining skill selections / points |
+| `nStorage` | flag | `0` / `1`; `1` sets the client's storage-unlocked flag |
+| `nMoney` | int64 | signed 64-bit amount (non-negative in practice) |
+| `nMinExp` | int | required experience threshold for a level/rank |
+| `nDStyle`, `nDSStyle` | int | display-style identifier from item/style tables |
+| `nItemID` | int | item id (`itembase.nID` / weapon list `heatitem.txt`); `-1` = empty slot where noted |
+| `nItemIvenID`, `nFromItemIvenID`, `nToItemIvenID`, `nSlotID`, `nFromInvenID`, `nToInvenID` | int | inventory slot/entry id (0-based slot index; DB has 22 slots) |
+| `nCI%d` | int | weapon option/attachment state (not multi-inventory): `0` = none, `1` = enabled, `2` = attached/locked |
+| `nPWp` / `nSWp` / `nTWp` | int | count of primary / secondary / throwing weapon entries (`%02d` indices) |
+| `nHotkeySlotID`, `nPassiveSlotID`, `nFromHotKeySlotID`, `nToHotKeySlotID` | int | `0`..`3` (4 hotkey / passive slots) |
+| `nSkillID`, `nSkillLVL` | int | skill id and level from skill tables; level non-negative |
+| `nTeam` | int | `1` or `2` (the two team sides; server uses `0xff` internally for unassigned) |
+| `nClanGame` | flag | `0` = normal room, `1` = clan room |
+| `nTeamChange`, `nFriendyF`, `nAutoBln`, `nBlockGame`, `nClanMD` | flag | `0` / `1` |
+| `nMaxPl` | int | room player cap `2`..`24` (the leaked 1.6 server rejects otherwise with `nReason 0x25`) |
+| `nRound` | int | round count; client clamps to `6`..`10` |
+| `nMaxKill` | int | kill limit; client clamps to `10`..`100`; `0` = unlimited in clan fixed setup |
+| `nMinLevel`, `nMaxLevel` | int | character level bound `0`..`18`; `-1` = no bound |
+| `nLimitLvl` | int | clan minimum level limit `0`..`18` |
+| `nCancel`, `nJoin`, `nEnter`, `nReady`, `nConfirmFinal`, `nEndFlag` | flag | `0` / `1` (a few use `0`/non-zero) |
+| `nColor` | int | `0` = white, `1` = red, `2` = green, `3` = blue |
+| `nPage`, `nMaxPage` | int | 0-based page number / non-negative maximum page count |
+| `nIdx` | int | room / channel / row index (`0`..`n` room table index) |
+| `nUserCount`, `nMaxUserCount` | int | non-negative user counts (`nUserCount <= nMaxUserCount`) |
+| `nLobbyPort`, `nPort` | int | TCP port `1`..`65535` |
+| `nProVer` | int | protocol version; 1.9 client sends `0x410`; the leaked 1.6 server's LobbySvr compares against `0x409` |
+| `nAuthType` | int | `1` / `2` in the launcher flow; the leaked 1.6 server's AuthSvr compares with `1` |
+| `nUserNum` | int | launcher sequence/user number; any int |
+| `nLobbyStat` | int | lobby-server status code stored on the AuthSvr lobby entry |
+| `nLobbyGrade`, `nLobbyGradeMin` | int | lobby grade / minimum grade; optional in the leaked 1.6 server's AuthSvr ACK (absent -> `0`) |
+| `nWdID` | int | lobby/world id selected from the AuthSvr lobby list |
+| `nSkillCount` | int | number of learned skills listed in `MSG_ID_SKILL_LIST_ACK` |
+| `nSet`, `nOrder` | int | multi-inventory set number / ordering value |
+| `nItemAV`, `nItemRt` | int | cash-item availability duration / rate value |
+| `nPItemIndex`, `nPItemID` | int | parent/shop cash-item index/id |
+| `nFlag` | int | clan rank-list selector; observed `1` (clan screen) and `2` (ranking screen) |
+| `nMode` | int | room-list list mode; client sends `0` on the max-page request |
+| `nRoomID` | int | room id (same space as `nIdx` in the room table) |
+| `nGSID` / `nChID` | int | game-server / channel ids (server-internal or server-originated) |
+| `nWeaponSlot`, `nInvenSlot`, `nAttSlot` | int | weapon / inventory / attachment slot indices for the weapon-option request |
+
+### Valid `nMapID` values
+
+The client map table (78 rows) defines the map ids used by room requests and rows. Values are ids; the `mode` column is the client map mode (`0` normal, `1`/`2` variants, `3` shooting range).
+
+- `0`/`1` 叢林瀑布 (FALL, modes 0/2), `2`/`3` 飯店 (HOTEL, 0/2), `4`/`5` 沙漠風暴 (temple_01, 0/2), `6`/`7` 惡魔島 1 (ALCATRAZ-01, 0/2), `8`/`9` 軍火庫 (WAREHOUSE, 0/2), `10`/`11` 機場 (AIRPORT, 0/2), `12`/`13` 祭壇 (ALTAR, 0/2), `14`/`15` 發電站 (SUBWAY, 0/2), `16`/`17` 航空站 (CITYAIRTERMINAL, 0/2), `18`/`19` 故宮博物院 (TWMUSEUM, 0/2), `20`/`21` 總統府 (PresidentHouse, 0/2), `22`/`23` 惡魔島 2 (ALCATRAZ-02, 0/2), `24` 死亡迴廊 (DEATH_ROOM, mode 0 only), `26`/`27` 羅馬殿堂 2 (temple_02, 0/2), `28`/`29` 沙漠古蹟 (desert, 0/2), `30`/`31` Dust2 (CITY, 0/2), `33`/`34` 香港-旺角 (HONGKONG, 0/2), `37`/`38` 地下鐵 (RESUBWAY, 0/2), `39`/`40` 雪嶺 (Snowvally, 0/2), `41`/`42` GrayHammer (0/2).
+- Mode-1 ids (`100`..`142`, even): `100` 叢林瀑布, `102` 飯店, `104` 沙漠風暴, `106` 惡魔島 1, `108` 軍火庫, `110` 機場, `112` 祭壇, `114` 發電站, `116` 航空站, `118` 故宮博物院, `120` 總統府, `122` 惡魔島 2, `124` 死亡迴廊, `126` 羅馬殿堂 2, `128` 沙漠古蹟, `130` Dust2, `132` Four-Room, `134` 旺角, `136` 射擊場 (mode 3), `138` 地下鐵, `140` 雪嶺, `142` GrayHammer.
+- Mode-2 ids (`200`..`242`, even): `200` 叢林瀑布, `202` 飯店, `204` 沙漠風暴, `206` 惡魔島 1, `210` 機場, `214` 發電站, `216` 航空站, `218` 故宮博物院, `220` 總統府, `222` 惡魔島 2, `226` 羅馬殿堂 2, `228` 沙漠古蹟, `230` Dust2, `234` 旺角, `238` 地下鐵, `240` 雪嶺, `242` GrayHammer (`208`/`212`/`224`/`232`/`236` are not present).
+
+### 1.9 vs leaked 1.6 server drift notes
+
+- **Protocol version:** 1.9 sends `nProVer 0x410` in both `MSG_ID_LOGIN_AUTH_REQ` and `MSG_ID_LOBBY_AUTH_REQ`; the leaked 1.6 server's AuthSvr reads `nProVer` without comparing it, while its LobbySvr handling `MSG_ID_LOBBY_AUTH_REQ` accepts only `0x409` and replies `nResult 0` / `nReason 0x35`. A 1.9-compatible LobbySvr must accept `0x410` (and may keep `0x409`).
+- **Auth type:** the leaked 1.6 server's AuthSvr compares `nAuthType == 1` for special login paths; the 1.9 launcher sends `1` when its launch-info numeric field is `0`, otherwise `2`.
+- **Key drift:** for `MSG_ID_CHAR_INFO_ACK`, the leaked 1.6 server emits `nHP` where 1.9 expects `nRP`, and omits `nClasstTnkl`/`nClassLvTnkl`/`nStorage`; for `MSG_ID_ITEM_LIST_ACK`, it emits `nItemID%d` where 1.9 reads `nID%d`. A 1.9-compatible server must emit the 1.9 keys.
+- **Message-id coverage:** the leaked 1.6 server's LobbySvr dispatch covers 70 of the 92 unique LobbySvr request ids documented here (AuthSvr owns `MSG_ID_LOGIN_AUTH_REQ`/`MSG_ID_LOBBY_LIST_INFO_REQ`). The remaining request ids are marked `1.9` only. The leaked 1.6 server also accepts older request ids with no builder in this client version, so server-side semantics confirm field names rather than prove exact 1.9 ids.

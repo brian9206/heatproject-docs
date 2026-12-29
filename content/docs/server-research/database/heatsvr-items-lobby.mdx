@@ -11,7 +11,7 @@ This page documents `heatsvr`'s shop item catalogue (`ItemBase`), item drop and 
 
 ### Item Category Codes (`ItemBase.nType` & `nKind`)
 
-`ItemBase.nType` is the top-level item category and also corresponds to equipment slot indices `0`–`4` when an item is equipped (see `NewCharInven` on the [Characters & Skills](/en/database/heatsvr-characters) page). `ItemBase.nKind` is the sub-type within that category:
+`ItemBase.nType` is the top-level item category and also corresponds to equipment slot indices `0`–`4` when an item is equipped (see `NewCharInven` on the [Characters & Skills](/en/server-research/database/heatsvr-characters) page). `ItemBase.nKind` is the sub-type within that category:
 
 - Weapons/firearms occupy low integer `nID` values starting at `0`; uniform/skin items occupy the `1000`+ `nID` range.
 - `nMinExp` is the minimum character EXP (`CharMain.nExp`) needed to buy/equip the item (`0` = unrestricted, positive integer = EXP threshold).

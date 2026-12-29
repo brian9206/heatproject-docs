@@ -7,11 +7,6 @@ const copy: Record<string, { title: string; description: string; home: string }>
     description: 'The page you are looking for may have been removed or does not exist.',
     home: 'Back to docs home',
   },
-  zh: {
-    title: '找不到頁面',
-    description: '你要尋找的頁面可能已被移除或不存在。',
-    home: '返回文件首頁',
-  },
 };
 
 export default async function NotFound() {

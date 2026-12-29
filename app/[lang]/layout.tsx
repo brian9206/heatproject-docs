@@ -17,7 +17,6 @@ const siteUrl = new URL(process.env.NEXT_PUBLIC_SITE_URL ?? 'http://localhost:30
 
 const descriptions: Record<string, string> = {
   en: 'HEAT Project server and client research compendium',
-  zh: 'HEAT Project（火線特戰隊）伺服器與客戶端研究資料彙編',
 };
 
 export async function generateMetadata({ params }: LayoutProps<'/[lang]'>): Promise<Metadata> {

@@ -3,11 +3,6 @@
   "description": "HEAT Project server and client research compendium",
   "pages": [
     "index",
-    "---Research---",
-    "architecture",
-    "database",
-    "protocol",
-    "---Appendix---",
-    "glossary"
+    "server-research"
   ]
 }

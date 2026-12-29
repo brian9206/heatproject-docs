@@ -1,0 +1,357 @@
+---
+title: Skills
+description: Skill list, selection, hotkey, passive and hotkey-swap messages.
+---
+
+<Callout type="warn" title="Version note">
+Message definitions come from the 1.9 client; server-side notes come from the leaked 1.6 server. `Supported version` lists the versions with evidence for each message; `Leaked 1.6 server behavior` is omitted for 1.9-only messages.
+</Callout>
+
+
+Skill state, learning and slot-assignment messages handled by **LobbySvr**.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant L as LobbySvr
+  C->>L: MSG_ID_SKILL_LIST_REQ
+  L-->>C: MSG_ID_SKILL_LIST_ACK
+  C->>L: MSG_ID_SKILL_SELECT_REQ
+  L-->>C: MSG_ID_SKILL_SELECT_ACK
+  C->>L: MSG_ID_SKILL_HOTKEY_REQ
+  L-->>C: MSG_ID_SKILL_HOTKEY_ACK
+  C->>L: MSG_ID_SKILL_PASSIVE_REQ
+  L-->>C: MSG_ID_SKILL_PASSIVE_ACK
+  C->>L: MSG_ID_SKILL_HOTKEY_SWAP_REQ
+  L-->>C: MSG_ID_SKILL_HOTKEY_SWAP_ACK
+`}
+/>
+
+
+## Messages
+
+### MSG_ID_SKILL_LIST_REQ
+
+**Numeric value:** `0x4400`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the full skill state. Called from the skill and character screens and after skill selection.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns the full skill state in `MSG_ID_SKILL_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_LIST_ACK](/en/server-research/protocol/skills#msg_id_skill_list_ack)
+
+### MSG_ID_SKILL_LIST_ACK
+
+**Numeric value:** `0x4401`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Loads the full skill state and refreshes the skill screen.
+
+- Reads `nResult`; on success reads `nRemainSkillPoint`.
+- Reads four hotkey pairs (`nHotKeyID%d`, `nHotKeyLVL%d`) and four passive pairs (`nPassiveID%d`, `nPassiveLVL%d`).
+- Reads index `0..nSkillCount-1` of `nSkillID%d`, `nSkillLVL%d`.
+- Refreshes the active character-info screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code. |
+| `nRemainSkillPoint` | int | int; remaining unspent skill points (non-negative). |
+| `nHotKeyID%d` | int | int; skill id in hotkey slot `%d` (`0`..`3`). |
+| `nHotKeyLVL%d` | int | int; level of the skill in hotkey slot `%d` (`0`..`3`). |
+| `nPassiveID%d` | int | int; passive skill id in slot `%d` (`0`..`3`). |
+| `nPassiveLVL%d` | int | int; level of the passive skill in slot `%d` (`0`..`3`). |
+| `nSkillCount` | int | int; number of learned skills in the main list. |
+| `nSkillID%d` | int | int; learned skill id at index `%d` (`0`..`nSkillCount-1`). |
+| `nSkillLVL%d` | int | int; level of learned skill at index `%d`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: 0 from the leaked 1.6 server.
+
+LobbySvr returns the full skill state in `MSG_ID_SKILL_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_LIST_REQ](/en/server-research/protocol/skills#msg_id_skill_list_req)
+
+### MSG_ID_SKILL_SELECT_REQ
+
+**Numeric value:** `0x4402`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Selects/learns a skill.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nSkillID` | int | int; skill id from the skill data table. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies skill selection and replies with `MSG_ID_SKILL_SELECT_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_SELECT_ACK](/en/server-research/protocol/skills#msg_id_skill_select_ack)
+
+### MSG_ID_SKILL_SELECT_ACK
+
+**Numeric value:** `0x4403`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of selecting/learning a skill. On success the client requests/refreshes the skill list; if the character-info screen is active it refreshes it.
+
+**UI event / message**
+
+- Success → `成功的獲得技能` ("Successfully obtained the skill.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: 0 from the leaked 1.6 server (not parsed by the client handler).
+
+LobbySvr applies skill selection and replies with `MSG_ID_SKILL_SELECT_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_SELECT_REQ](/en/server-research/protocol/skills#msg_id_skill_select_req)
+
+### MSG_ID_SKILL_HOTKEY_REQ
+
+**Numeric value:** `0x4404`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Assigns a skill to a hotkey slot.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nHotkeySlotID` | int | int `0..3`; hotkey slot index. |
+| `nSkillID` | int | int; skill id. |
+| `nSkillLVL` | int | int; skill level (non-negative). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the hotkey assignment and replies with `MSG_ID_SKILL_HOTKEY_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_HOTKEY_ACK](/en/server-research/protocol/skills#msg_id_skill_hotkey_ack)
+
+### MSG_ID_SKILL_HOTKEY_ACK
+
+**Numeric value:** `0x4405`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of assigning a skill to a hotkey slot. Reads `nResult`; if the character-info screen is active, refreshes the skill UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: 0 from the leaked 1.6 server (not parsed by the client handler).
+
+LobbySvr applies the hotkey assignment and replies with `MSG_ID_SKILL_HOTKEY_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_HOTKEY_REQ](/en/server-research/protocol/skills#msg_id_skill_hotkey_req)
+
+### MSG_ID_SKILL_PASSIVE_REQ
+
+**Numeric value:** `0x4408`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Assigns a passive skill.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nPassiveSlotID` | int | int `0..3`; passive skill slot index. |
+| `nSkillID` | int | int; passive skill id. |
+| `nSkillLVL` | int | int; skill level (non-negative). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the passive assignment and replies with `MSG_ID_SKILL_PASSIVE_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_PASSIVE_ACK](/en/server-research/protocol/skills#msg_id_skill_passive_ack)
+
+### MSG_ID_SKILL_PASSIVE_ACK
+
+**Numeric value:** `0x4409`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of assigning/selecting a passive skill. Reads `nResult`; if the character-info screen is active, refreshes the skill UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: 0 from the leaked 1.6 server (not parsed by the client handler).
+
+LobbySvr applies the passive assignment and replies with `MSG_ID_SKILL_PASSIVE_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_PASSIVE_REQ](/en/server-research/protocol/skills#msg_id_skill_passive_req)
+
+### MSG_ID_SKILL_HOTKEY_SWAP_REQ
+
+**Numeric value:** `0x440a`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Swaps two hotkey slots.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nFromHotKeySlotID` | int | int `0..3`; source hotkey slot. |
+| `nToHotKeySlotID` | int | int `0..3`; destination hotkey slot (both should differ). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr swaps the hotkey slots and replies with `MSG_ID_SKILL_HOTKEY_SWAP_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_HOTKEY_SWAP_ACK](/en/server-research/protocol/skills#msg_id_skill_hotkey_swap_ack)
+
+### MSG_ID_SKILL_HOTKEY_SWAP_ACK
+
+**Numeric value:** `0x440b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of swapping/moving a hotkey slot. Reads `nResult`; if the character-info screen is active, refreshes the skill UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: 0 from the leaked 1.6 server (not parsed by the client handler).
+
+LobbySvr swaps the hotkey slots and replies with `MSG_ID_SKILL_HOTKEY_SWAP_ACK`.
+
+**See also**
+
+- [MSG_ID_SKILL_HOTKEY_SWAP_REQ](/en/server-research/protocol/skills#msg_id_skill_hotkey_swap_req)

@@ -1,0 +1,476 @@
+---
+title: DoobicServer Messages
+description: DoobicServer ↔ LaunchSvr and LobbySvr game-server control and reporting messages.
+---
+
+<Callout type="warn" title="Version note">
+  These messages belong to the 1.6 DoobicServer game-server wrapper and its LaunchSvr/LobbySvr connections. 1.9 never had a publicly leaked server side; this is a server-internal channel and is not used by the client.
+</Callout>
+
+Internal control and reporting messages used by **DoobicServer** to register with **LaunchSvr**, send heartbeats, request termination, and report game-server readiness, player join/leave, experience, team changes, rank statistics and clan results to **LobbySvr**.
+
+## Connections and direction
+
+| Connection | Target | Messages |
+| --- | --- | --- |
+| LaunchSvr connection | `127.0.0.1:5001` (hard-coded) | `MSG_ID_GAME_SVR_REGISTER_REQ` register, `MSG_ID_GAME_SVR_CHECK_REQ` heartbeat, `MSG_ID_GAME_SVR_KILL_REQ` kill request |
+| LobbySvr connection | `LobbySvrAddress:LobbySvrPort` (command-line `-p`/`-l`, default `127.000.000.1:15003`) | `MSG_ID_GAME_SVR_START_OK_REQ` ready, `MSG_ID_GAME_SVR_ENTER_GAME_REQ` enter, `MSG_ID_GAME_SVR_EXIT_GAME_REQ` exit, `MSG_ID_GAME_SVR_TERMINATE_REQ` terminate, `MSG_ID_GAME_SVR_UPDATE_EXP_REQ` experience update, `MSG_ID_GAME_SVR_TEAM_CHANGE_REQ` team change, `MSG_ID_GAME_SVR_UPDATE_RANK_REQ` rank update, `MSG_ID_GAME_SVR_CLAN_RESULT_REQ` clan result |
+
+In the leaked 1.6 server, both connections carry traffic in the **DoobicServer → LaunchSvr/LobbySvr** direction only. LaunchSvr and LobbySvr update their internal tables but build no TCP reply to the game server. DoobicServer parses and discards any inbound frame; only a TCP close/reset matters, which triggers the LobbySvr reconnect path on the client side.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant D as DoobicServer
+  participant Launch as LaunchSvr
+  participant Lobby as LobbySvr
+  D->>Launch: MSG_ID_GAME_SVR_REGISTER_REQ
+  loop every 10 s
+    D->>Launch: MSG_ID_GAME_SVR_CHECK_REQ
+  end
+  D->>Lobby: MSG_ID_GAME_SVR_START_OK_REQ
+  D->>Lobby: MSG_ID_GAME_SVR_ENTER_GAME_REQ
+  D->>Lobby: MSG_ID_GAME_SVR_TEAM_CHANGE_REQ
+  D->>Lobby: MSG_ID_GAME_SVR_EXIT_GAME_REQ
+  D->>Lobby: MSG_ID_GAME_SVR_UPDATE_EXP_REQ
+  D->>Lobby: MSG_ID_GAME_SVR_UPDATE_RANK_REQ
+  D->>Lobby: MSG_ID_GAME_SVR_CLAN_RESULT_REQ
+  D->>Lobby: MSG_ID_GAME_SVR_TERMINATE_REQ
+  D->>Launch: MSG_ID_GAME_SVR_KILL_REQ
+`}
+/>
+
+## Messages
+
+### MSG_ID_GAME_SVR_START_OK_REQ
+
+**Numeric value:** `0x3009`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Announces that this game server is ready after DoobicServer has connected to LobbySvr. Sent after a 3-second wait following the engine's ready notification. DoobicServer does not resend it if the LobbySvr socket later reconnects.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id from command-line `-s` (default `1`). |
+| `nPort` | int | Bound game port as reported by the engine's server-address query (initially `-t`, default `27888`). |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr records the game-server session, takes the game-server IP from the connection, and replies to the waiting client with [`MSG_ID_GAME_SERVER_ADDR_ACK`](/en/server-research/protocol/game-rooms#msg_id_game_server_addr_ack) carrying the game IP and port.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_TERMINATE_REQ](#msg_id_game_svr_terminate_req)
+- [MSG_ID_GAME_SERVER_ADDR_ACK](/en/server-research/protocol/game-rooms#msg_id_game_server_addr_ack)
+
+### MSG_ID_GAME_SVR_ENTER_GAME_REQ
+
+**Numeric value:** `0x300a`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Reports that a player entered the game, triggered by the engine's player-enter notification (`chCharName`). DoobicServer also marks the server as having had a player, which disables the 2-minute no-player kill timer.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id (`-s`). |
+| `chCharName` | string | Character name; UTF-16LE, converted from the engine notification string. |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr looks up the character by `chCharName`, marks the game-server/character pending state, and records the current time.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_EXIT_GAME_REQ](#msg_id_game_svr_exit_game_req)
+- [MSG_ID_GAME_SVR_TEAM_CHANGE_REQ](#msg_id_game_svr_team_change_req)
+
+### MSG_ID_GAME_SVR_EXIT_GAME_REQ
+
+**Numeric value:** `0x300c`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Reports that a player left the game, triggered by the engine's player-leave notification; the same event also sends `MSG_ID_GAME_SVR_UPDATE_EXP_REQ`. Sent only when the LobbySvr connection is marked connected.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id (`-s`). |
+| `chCharName` | string | Character name. |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr finds the character, updates its state to the left-game state, and updates the leave flag.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_UPDATE_EXP_REQ](#msg_id_game_svr_update_exp_req)
+
+### MSG_ID_GAME_SVR_TERMINATE_REQ
+
+**Numeric value:** `0x300d`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Tells LobbySvr that the game server is shutting down. Sent when shutdown begins (engine shutdown, `World ended` console line, or dialog cancel). DoobicServer stops engine ticks, sets its termination flag, and arms a 20-second timer before contacting LaunchSvr.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id (`-s`). |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr clears the game-server session, sends [`MSG_ID_LAUNCH_GAME_SVR_STOP_REQ`](#msg_id_launch_game_svr_stop_req) for the same `nGSID` to the LaunchSvr that owns it, and releases the session objects.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_KILL_REQ](#msg_id_game_svr_kill_req)
+- [MSG_ID_LAUNCH_GAME_SVR_STOP_REQ](#msg_id_launch_game_svr_stop_req)
+
+### MSG_ID_GAME_SVR_UPDATE_EXP_REQ
+
+**Numeric value:** `0x3010`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Reports a completed player's match result for persistence. Triggered when a player leaves the game, immediately after `MSG_ID_GAME_SVR_EXIT_GAME_REQ`. The engine's round-point and kill-experience values are logged but not forwarded.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id (`-s`). |
+| `chCharName` | string | Character name. |
+| `nExp` | int | Experience gained. |
+| `nKill` | int | Kills. |
+| `nDead` | int | Deaths. |
+| `nMoney` | int | Money (32-bit in the message). |
+| `nGameEnd` | int | Game-end flag. |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr validates and clamps values (for example, `nExp` must be within `0..50000`), accumulates character statistics, records last-online elapsed time, and updates the database and related objects.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_EXIT_GAME_REQ](#msg_id_game_svr_exit_game_req)
+- [MSG_ID_GAME_SVR_UPDATE_RANK_REQ](#msg_id_game_svr_update_rank_req)
+
+### MSG_ID_GAME_SVR_REGISTER_REQ
+
+**Numeric value:** `0x3012`
+
+**Direction:** DoobicServer → LaunchSvr
+
+**Description**
+
+Registers the freshly started game-server window with LaunchSvr. Sent once immediately after connecting to LaunchSvr at startup, before the engine is loaded. The window title is formatted as `"<HostName> - Doobic Server (Closed Beta) Running"`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chWindowText` | string | Window title (wide form of the formatted title). |
+| `hWnd` | int | Dialog window handle, sent as a decimal 32-bit integer. |
+| `nGSID` | int | Server id (`-s`). |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LaunchSvr looks up its server record by `nGSID`, stores the window handle and window title, and marks the instance as registered. No TCP reply is sent.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_KILL_REQ](#msg_id_game_svr_kill_req)
+- [MSG_ID_GAME_SVR_CHECK_REQ](#msg_id_game_svr_check_req)
+
+### MSG_ID_GAME_SVR_KILL_REQ
+
+**Numeric value:** `0x3013`
+
+**Direction:** DoobicServer → LaunchSvr
+
+**Description**
+
+Requests that LaunchSvr remove/stop this game-server instance. Sent from the kill path when the LaunchSvr connection is live: triggered by the 120-second no-player watchdog, the 20-second termination timer after `MSG_ID_GAME_SVR_TERMINATE_REQ`, an engine shutdown event, the `World ended` console line, or dialog cancel. After sending, DoobicServer arms a 120-second exit timer. If LaunchSvr is not connected, DoobicServer exits immediately.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `hWnd` | int | Dialog window handle, sent as a decimal 32-bit integer. |
+| `nGSID` | int | Server id (`-s`). |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LaunchSvr finds the server record by `nGSID`, terminates the DoobicServer process, and removes/frees the record. No TCP reply is sent.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_REGISTER_REQ](#msg_id_game_svr_register_req)
+- [MSG_ID_LAUNCH_GAME_SVR_STOP_REQ](#msg_id_launch_game_svr_stop_req)
+- [MSG_ID_GAME_SVR_TERMINATE_REQ](#msg_id_game_svr_terminate_req)
+
+### MSG_ID_GAME_SVR_CHECK_REQ
+
+**Numeric value:** `0x3014`
+
+**Direction:** DoobicServer → LaunchSvr
+
+**Description**
+
+Periodic liveness heartbeat sent by the check thread every 10 seconds. On send failure DoobicServer logs that it is not connected to LaunchSvr.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `hWnd` | int | Dialog window handle, sent as a decimal 32-bit integer. |
+| `nGSID` | int | Server id (`-s`). |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LaunchSvr finds the server record by `nGSID` and updates its last-heartbeat timestamp. No TCP reply is sent.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_REGISTER_REQ](#msg_id_game_svr_register_req)
+
+### MSG_ID_GAME_SVR_TEAM_CHANGE_REQ
+
+**Numeric value:** `0x301f`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Reports a player's team change or assignment from the game server, triggered by the engine's team-change notification (`chCharName`, `nTeam`).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id (`-s`). |
+| `chCharName` | string | Character name. |
+| `nTeam` | int | Team number. |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr finds the character for the given `nGSID`, stores `nTeam`, and sends [`MSG_ID_TEAM_CHANGE_NOTIFY_ACK`](/en/server-research/protocol/game-rooms#msg_id_team_change_notify_ack) to the client with the updated waiting-room team.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_ENTER_GAME_REQ](#msg_id_game_svr_enter_game_req)
+- [MSG_ID_TEAM_CHANGE_NOTIFY_ACK](/en/server-research/protocol/game-rooms#msg_id_team_change_notify_ack)
+
+### MSG_ID_GAME_SVR_UPDATE_RANK_REQ
+
+**Numeric value:** `0x3022`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Reports a player's combat and rank statistics at game end, triggered by the engine's match-result notification. The outbound message places `nBombPlant`/`nBombDefused` before `nWin`/`nLose`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id (`-s`). |
+| `chCharName` | string | Character name. |
+| `nHeadShot` | int | Headshot kills. |
+| `nFirstKill` | int | First-kill count. |
+| `nFirstDead` | int | First-death count. |
+| `nDoubleKill` | int | Double kills. |
+| `nMultiKill` | int | Multi kills. |
+| `nUnbelievable` | int | Unbelievable multikills. |
+| `nBombPlant` | int | Bombs planted. |
+| `nBombDefused` | int | Bombs defused. |
+| `nWin` | int | Wins. |
+| `nLose` | int | Losses. |
+| `nSuicide` | int | Suicides. |
+| `nTeamKill` | int | Team kills. |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr parses the same fields and applies them to the player's combat statistics and rank records.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_UPDATE_EXP_REQ](#msg_id_game_svr_update_exp_req)
+- [MSG_ID_GAME_SVR_CLAN_RESULT_REQ](#msg_id_game_svr_clan_result_req)
+
+### MSG_ID_GAME_SVR_CLAN_RESULT_REQ
+
+**Numeric value:** `0x3023`
+
+**Direction:** DoobicServer → LobbySvr
+
+**Description**
+
+Reports a clan-match or game result, triggered by the engine's clan-match result notification. DoobicServer computes `nStat` as `0` when the incoming first value is `1` or `2`, otherwise `1`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Server id (`-s`). |
+| `nStat` | int | Computed status: `1` normally, `0` for the first-value `1`/`2` branch. |
+| `nNoManner` | int | No-manner flag or count. |
+| `nHostMC` | int | Host mis-completion value. |
+| `nGuestMC` | int | Guest mis-completion value. |
+| `nHostKN` | int | Host kills. |
+| `nGuestKN` | int | Guest kills. |
+| `nHostDN` | int | Host deaths. |
+| `nGuestDN` | int | Guest deaths. |
+| `nDeuce` | int | Draw/deuce flag. |
+| `nWinClan` | int | Winning clan id. |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LobbySvr parses the clan-result fields and updates clan-game records and log tables.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_UPDATE_RANK_REQ](#msg_id_game_svr_update_rank_req)
+
+## Related LaunchSvr control messages
+
+These messages use the same `0x30xx` channel but are built by **LobbySvr** and sent to **LaunchSvr**, not by DoobicServer.
+
+### MSG_ID_LAUNCH_GAME_SVR_REQ
+
+**Numeric value:** `0x3007`
+
+**Direction:** LobbySvr → LaunchSvr
+
+**Description**
+
+Asks LaunchSvr to start a new game-server instance. LaunchSvr builds the DoobicServer command line (`-h`, `-p`, `-s`, `-r`, `-g`, `-m`, `-t`, `-l`, `-k`, `-a`, `-w`, `-f`, `-c`), launches the process, and waits for its `MSG_ID_GAME_SVR_REGISTER_REQ` registration.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Game-server id to create. |
+| `chGN` | string | Game name / host name passed to the instance. |
+| `nMID` | int | Map id. |
+| `nU`, `lB`, `nC`, `nF`, `nT`, `nA`, `nMK`, `nR`, `nMP` | int | Remaining server attributes from LaunchSvr's instance configuration (port, round/player/option values). |
+
+**Supported version**
+
+- 1.6
+
+**See also**
+
+- [MSG_ID_GAME_SVR_REGISTER_REQ](#msg_id_game_svr_register_req)
+
+### MSG_ID_LAUNCH_GAME_SVR_STOP_REQ
+
+**Numeric value:** `0x300e`
+
+**Direction:** LobbySvr → LaunchSvr
+
+**Description**
+
+Tells LaunchSvr to stop/remove the game-server instance identified by `nGSID`. Built when LobbySvr receives `MSG_ID_GAME_SVR_TERMINATE_REQ` from a game server, or when a client disconnect leaves a game server empty. It is addressed to the LaunchSvr that owns the game-server entry.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nGSID` | int | Game-server id to stop. |
+
+**Supported version**
+
+- 1.6
+
+**Server handling**
+
+LaunchSvr finds the server record by `nGSID` and terminates the process. No TCP reply is sent.
+
+**See also**
+
+- [MSG_ID_GAME_SVR_TERMINATE_REQ](#msg_id_game_svr_terminate_req)
+- [MSG_ID_GAME_SVR_KILL_REQ](#msg_id_game_svr_kill_req)
+
+### MSG_ID_GAME_SVR_START_ACK
+
+**Numeric value:** `0x3008`
+
+**Direction:** LobbySvr inbound handler only (no sender in shipped builds)
+
+**Description**
+
+Legacy game-server start acknowledgement. LobbySvr has an inbound handler that only logs the message; no shipped DoobicServer, LobbySvr or LaunchSvr builds send this message.
+
+**Fields**
+
+No fields are documented.
+
+**Supported version**
+
+- 1.6

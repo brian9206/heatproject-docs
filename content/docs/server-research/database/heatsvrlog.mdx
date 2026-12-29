@@ -24,7 +24,7 @@ description: "`heatsvrlog` log database: all 7 tables with complete column types
 | `GenItemLog` | `SetGenItemLog` (stored procedure) | Generated-item record (`nItemID`, `nMapID`, `tCreateTime`) — writes `@chRoomName` into `chCharName` |
 | `TradeItemLog` | Direct SQL `INSERT INTO TradeItemLog(...)` (no insert stored procedure exists for this table) | Player-to-player trade snapshot: 5 item slots per side (`nItemID00A`–`04A`, `nItemID00B`–`04B`), gold amounts, both names/IDs, timestamp |
 
-Cross-database maintenance procedure `idxreset` (in `heatsvrlog`) reads `heatsvr.dbo.charmain` and rewrites `GameLog.nCharID` by matching `chcharname`. Full parameter lists and exact `INSERT` column mappings are on [Stored Procedures](/en/database/stored-procedures).
+Cross-database maintenance procedure `idxreset` (in `heatsvrlog`) reads `heatsvr.dbo.charmain` and rewrites `GameLog.nCharID` by matching `chcharname`. Full parameter lists and exact `INSERT` column mappings are on [Stored Procedures](/en/server-research/database/stored-procedures).
 
 ## Log Table Column Definitions
 
@@ -192,4 +192,4 @@ Player-to-player direct trade audit log (**in the `heatsvrlog` database, not `he
 | `nCharIDA` | `int` | NULL | `-1` | — | Character ID of trade side A (`nCharIDA`, `int`, default `-1`): numeric `CharMain.nCharID` of side A. |
 | `nCharIDB` | `int` | NULL | `-1` | — | Character ID of trade side B (`nCharIDB`, `int`, default `-1`): numeric `CharMain.nCharID` of side B. |
 
-All 7 `heatsvrlog` stored procedures (including `GetIdxOfGame`, `SetGameLog` and `idxreset`) are documented with parameters on the [Stored Procedures](/en/database/stored-procedures) page.
+All 7 `heatsvrlog` stored procedures (including `GetIdxOfGame`, `SetGameLog` and `idxreset`) are documented with parameters on the [Stored Procedures](/en/server-research/database/stored-procedures) page.

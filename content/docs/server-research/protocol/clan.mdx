@@ -1,0 +1,997 @@
+---
+title: Clans
+description: Clan info, creation, list, membership, join approval, ranking and management messages.
+---
+
+<Callout type="warn" title="Version note">
+Message definitions come from the 1.9 client; server-side notes come from the leaked 1.6 server. `Supported version` lists the versions with evidence for each message; `Leaked 1.6 server behavior` is omitted for 1.9-only messages.
+</Callout>
+
+
+Clan information, creation, listings, membership and management messages handled by **LobbySvr**.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant L as LobbySvr
+  C->>L: MSG_ID_CLAN_INFO_REQ
+  L-->>C: MSG_ID_CLAN_INFO_ACK
+  C->>L: MSG_ID_CLAN_JOIN_WAIT_COUNT_REQ
+  L-->>C: MSG_ID_CLAN_JOIN_WAIT_COUNT_ACK
+  C->>L: MSG_ID_CLAN_JOIN_WAIT_LIST_REQ
+  L-->>C: MSG_ID_CLAN_JOIN_WAIT_LIST_ACK
+  C->>L: MSG_ID_CLAN_LIST_PAGE_REQ
+  L-->>C: MSG_ID_CLAN_LIST_PAGE_ACK
+  C->>L: MSG_ID_CLAN_JOIN_REQ
+  L-->>C: MSG_ID_CLAN_JOIN_ACK
+  C->>L: MSG_ID_CLAN_JOIN_RESULT_REQ
+  L-->>C: MSG_ID_CLAN_JOIN_RESULT_ACK
+`}
+/>
+
+
+## Messages
+
+### MSG_ID_CLAN_INFO_REQ
+
+**Numeric value:** `0x4500`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the character's clan information. Called from character info, clan join and clan list screens.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns the character's clan name/status in `MSG_ID_CLAN_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_INFO_ACK](/en/server-research/protocol/clan#msg_id_clan_info_ack)
+
+### MSG_ID_CLAN_INFO_ACK
+
+**Numeric value:** `0x4501`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Updates the character's clan information.
+
+- On failure (`nResult == 0`) clears the client's clan state (no clan).
+- On success reads `chClanName` and `nStat`; if `nStat < 0` or the name is shorter than 2 characters, falls back to the no-clan state; otherwise stores the clan name and status.
+- Refreshes the character-info or clan screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = not in a clan / failure, non-zero = in a clan/success. |
+| `chClanName` | string | string; clan name. |
+| `nStat` | int | int; clan status/grade value. The client treats `nStat < 0` or a name shorter than 2 chars as 'no clan'; it stores values `0`/`1` for members (clan chat requires `< 2`); `3` is the client's internal 'no clan' marker (set when `nResult` is `0`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns the character's clan name/status in `MSG_ID_CLAN_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_INFO_REQ](/en/server-research/protocol/clan#msg_id_clan_info_req)
+
+### MSG_ID_CLAN_CREATE_REQ
+
+**Numeric value:** `0x4502`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Creates a clan with a name and level limit.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chClanName` | string | string; new clan name (non-empty UTF-16 string; client validates via clan-name duplicate check). |
+| `nLimitLvl` | int | int; minimum character level allowed to join, `0`..`18`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr creates the clan and replies with `MSG_ID_CLAN_CREATE_ACK`.
+
+The leaked 1.6 server uses `nReason 0x3f` on failure.
+
+**See also**
+
+- [MSG_ID_CLAN_CREATE_ACK](/en/server-research/protocol/clan#msg_id_clan_create_ack)
+
+### MSG_ID_CLAN_CREATE_ACK
+
+**Numeric value:** `0x4503`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shows the clan creation result on the clan-create or clan-server-create screen: already in a clan, clan name exists, or leader cancelled creation.
+
+**UI event / message**
+
+- `無法重複加入軍團(只能加入一支軍團)` ("Cannot join another clan; only one clan is allowed.")
+
+- `已存在的軍團名稱` ("Clan name already exists.")
+
+- `團長取消創建的軍團` ("The clan leader cancelled the created clan.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; failure reason (client shows `已加入軍團` / `已存在的軍團名稱` / `團長取消創建的軍團` messages per reason). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr creates the clan and replies with `MSG_ID_CLAN_CREATE_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_CREATE_REQ](/en/server-research/protocol/clan#msg_id_clan_create_req)
+
+### MSG_ID_CLAN_LIST_REQ
+
+**Numeric value:** `0x4504`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the clan list. Called from the clan list screens.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr streams clan-list rows in `MSG_ID_CLAN_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIST_ACK](/en/server-research/protocol/clan#msg_id_clan_list_ack)
+
+### MSG_ID_CLAN_LIST_ACK
+
+**Numeric value:** `0x4505`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+The clan-list screen parses one clan-list row.
+
+**UI event / message**
+
+- Role labels: `隊員` ("member") and `會團長` ("clan leader role label").
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chClanName` | string | string; clan name. |
+| `nStat` | int | int; clan status. |
+| `nRank` | int | int; clan rank. |
+| `nSum` | int | int; member/score sum (`ClanMain.nSum` column is member count). |
+| `nGP` | int | int; clan GP value. |
+| `nLimitLvl` | int | int `0`..`18`; minimum level limit. |
+| `nCLP` | int | int; clan LP/point value. |
+| `tCreate` | string | string; creation date/time text. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`tCreate`: the leaked 1.6 server formats `%Y.%m.%d %s`.
+
+LobbySvr streams clan-list rows in `MSG_ID_CLAN_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIST_REQ](/en/server-research/protocol/clan#msg_id_clan_list_req)
+
+### MSG_ID_CLAN_LIST_PAGE_REQ
+
+**Numeric value:** `0x4506`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests a page of the clan list.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nPage` | int | int; 0-based page number of the clan-list page. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns the requested clan-list page in `MSG_ID_CLAN_LIST_PAGE_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIST_PAGE_ACK](/en/server-research/protocol/clan#msg_id_clan_list_page_ack)
+
+### MSG_ID_CLAN_LIST_PAGE_ACK
+
+**Numeric value:** `0x4507`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+The clan-list screen parses one row/page entry for the clan list.
+
+**Fields**
+
+parsed by client screen handlers
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `00` | string | string; entry character name. |
+| `01` | int64 | int64; experience. |
+| `02` | int | int; `nNationType` (`1` = Kronoc, `2` = Cinor). |
+| `04` | int | int; body appearance index. |
+| `05` | int | int; head appearance index. |
+| `06` | int | int; face appearance index. |
+| `07` | int | int; hair appearance index. |
+| `08` | int | int; character loadout slot-4 item value. |
+| `12` | int | int; `nRank`. |
+| `22` | int | int; flag. |
+| `23` | int | int; character/clan status field. |
+| `nRP` | int | int; optional (1.9 client reads it; defaults to 0 if absent). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Packed row emitted by the leaked 1.6 server for `MSG_ID_CLAN_LIST_PAGE_REQ`.
+
+`22`: the leaked 1.6 server sends `1`.
+
+`nRP`: the leaked 1.6 server does not emit → 0.
+
+LobbySvr returns the requested clan-list page in `MSG_ID_CLAN_LIST_PAGE_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIST_PAGE_REQ](/en/server-research/protocol/clan#msg_id_clan_list_page_req)
+
+### MSG_ID_CLAN_JOIN_WAIT_COUNT_REQ
+
+**Numeric value:** `0x4508`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the number of pending clan-join applications for the requesting player's clan.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr reads the player's clan id and runs `GetNumOfClanWaitJoin`; it replies with `MSG_ID_CLAN_JOIN_WAIT_COUNT_ACK` carrying `nSum`.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_WAIT_COUNT_ACK](/en/server-research/protocol/clan#msg_id_clan_join_wait_count_ack)
+
+### MSG_ID_CLAN_JOIN_WAIT_COUNT_ACK
+
+**Numeric value:** `0x4509`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Stores the pending-application count, computes the page count, and immediately requests page 0 with `MSG_ID_CLAN_JOIN_WAIT_LIST_REQ`. The 1.9 client's page-count arithmetic uses 15 entries per page, while the leaked 1.6 server returns 7 rows per page (version drift).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nSum` | int | int; number of pending clan-join applications for the player's clan (`GetNumOfClanWaitJoin`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns the pending clan-join application count in `MSG_ID_CLAN_JOIN_WAIT_COUNT_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_WAIT_COUNT_REQ](/en/server-research/protocol/clan#msg_id_clan_join_wait_count_req)
+
+### MSG_ID_CLAN_JOIN_WAIT_LIST_REQ
+
+**Numeric value:** `0x450a`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests one page of the requesting player's clan pending join applications (`ClanJoinWaitCharList`).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nPage` | int | int; 0-based page number of the clan join-wait list (the leaked 1.6 server returns 7 rows per page, offset `nPage * 7`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr rate-limits the request to one per 500 ms per player and queries `ClanJoinWaitCharList` for the player's own clan, returning up to 7 applicants for the requested page; it emits one `MSG_ID_CLAN_JOIN_WAIT_LIST_ACK` per returned applicant.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_WAIT_LIST_ACK](/en/server-research/protocol/clan#msg_id_clan_join_wait_list_ack)
+
+### MSG_ID_CLAN_JOIN_WAIT_LIST_ACK
+
+**Numeric value:** `0x450b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Parses one clan join-waiting-list row and adds it to the pending-application list on the clan screen. One packet is emitted per pending applicant.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `00` | string | string; applicant character name. |
+| `01` | int64 | int64; experience. |
+| `02` | int | int; `nNationType` (`1` = Kronoc, `2` = Cinor). |
+| `04` | int | int; body appearance index. |
+| `05` | int | int; head appearance index. |
+| `06` | int | int; face appearance index. |
+| `07` | int | int; hair appearance index. |
+| `08` | int | int; character loadout slot-4 item value. |
+| `12` | int | int; `nRank`. |
+| `nRP` | int | int; optional (1.9 client reads it; defaults to 0 if absent). |
+
+- Client screen handlers read `00`, `01`, `02`, `12` and `nRP`.
+- The leaked 1.6 server always emits `00`; fields `01`, `02`, `04`, `05`, `06`, `07`, `08`, `12` are added only when the applicant's character exists in the live lobby character table.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Packed row emitted by the leaked 1.6 server for `MSG_ID_CLAN_JOIN_WAIT_LIST_REQ`.
+
+`nRP`: the leaked 1.6 server does not emit → 0.
+
+LobbySvr returns a page of pending clan-join applicants in `MSG_ID_CLAN_JOIN_WAIT_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_WAIT_LIST_REQ](/en/server-research/protocol/clan#msg_id_clan_join_wait_list_req)
+
+### MSG_ID_CLAN_LIMIT_LEVEL_REQ
+
+**Numeric value:** `0x450c`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sets the clan join/level limit.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nLimitLvl` | int | int `0`..`18`; new minimum level for joining the clan. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr sets the clan limit level and replies with `MSG_ID_CLAN_LIMIT_LEVEL_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIMIT_LEVEL_ACK](/en/server-research/protocol/clan#msg_id_clan_limit_level_ack)
+
+### MSG_ID_CLAN_LIMIT_LEVEL_ACK
+
+**Numeric value:** `0x450d`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of setting a clan's required/limit level; shows the clan-settings-changed message on success.
+
+**UI event / message**
+
+- `已更改軍團設定` ("Clan settings changed.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; result code (`已更改軍團設定` on success). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr sets the clan limit level and replies with `MSG_ID_CLAN_LIMIT_LEVEL_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIMIT_LEVEL_REQ](/en/server-research/protocol/clan#msg_id_clan_limit_level_req)
+
+### MSG_ID_CLAN_JOIN_REQ
+
+**Numeric value:** `0x450e`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Applies to join a clan by name.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chClanName` | string | string; clan name to join. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr registers the join application in `ClanJoinWaitCharList` and replies with `MSG_ID_CLAN_JOIN_ACK`.
+
+Leaked 1.6 server failure codes: `0x41` = same nation only, `0x42` = clan does not exist, `0x43` = level does not match, `0x44` = generic, `0x49` = clan full.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_ACK](/en/server-research/protocol/clan#msg_id_clan_join_ack)
+
+### MSG_ID_CLAN_JOIN_ACK
+
+**Numeric value:** `0x450f`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of a clan join request; shows the failure reason or the application-submitted confirmation.
+
+**UI event / message**
+
+- Failure reasons → `不存在的軍團名稱` ("Non-existent clan name"), `只能加入相同國家的軍團` ("Can only join a clan of the same nation"), `所選的軍團與等級不符` ("Selected clan does not match your level"), `該軍團已超過最多人數限制, 無法再申請加入.` ("The clan is at maximum members; cannot apply.")
+
+- Success prompt → `申請加入了%1!s!軍團` ("Applied to join clan %1!s!.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x41` = same-nation-only, `0x42` = unknown clan, `0x43` = level mismatch, `0x49` = clan full; other values = generic. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr registers the join application in `ClanJoinWaitCharList` and replies with `MSG_ID_CLAN_JOIN_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_REQ](/en/server-research/protocol/clan#msg_id_clan_join_req)
+
+### MSG_ID_CLAN_JOIN_RESULT_REQ
+
+**Numeric value:** `0x4510`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Accepts or rejects a clan join application. Two variants exist: one sends `nJoin=1` (accept) and the other sends `nJoin=0` (reject).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; applicant character name. |
+| `nJoin` | int | int `{0, 1}`: `1` = accept application, `0` = reject. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the accept/reject answer, removes the pending entry from `ClanJoinWaitCharList`, and replies with `MSG_ID_CLAN_JOIN_RESULT_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_RESULT_ACK](/en/server-research/protocol/clan#msg_id_clan_join_result_ack)
+
+### MSG_ID_CLAN_JOIN_RESULT_ACK
+
+**Numeric value:** `0x4511`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of a clan join/stat application.
+
+- Reads `chCharName`; compares it with the current character name. If it is the local character, reads `nJoin` and shows accepted/rejected accordingly.
+- On the clan join-wait screen, parses `nJoin` and updates the applicant row.
+
+**UI event / message**
+
+- Local character, `nJoin == 0` → `軍團加入申請被拒絕` ("Clan join request was rejected.")
+
+- Local character, `nJoin != 0` → `您的加入軍團申請已被接受` ("Your clan join request was accepted.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; applicant character name. |
+| `nJoin` | int | int `{0,1}`: `0` = join request rejected, non-zero = accepted. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the accept/reject answer, removes the pending entry from `ClanJoinWaitCharList`, and replies with `MSG_ID_CLAN_JOIN_RESULT_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_JOIN_RESULT_REQ](/en/server-research/protocol/clan#msg_id_clan_join_result_req)
+
+### MSG_ID_CLAN_MEMBER_STATUS_REQ
+
+**Numeric value:** `0x4512`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Clan member status/action request (cancel application, kick member, leave clan).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; target member/character name (or the caller's name for cancel/leave). |
+| `nStat` | int | int; clan status/action code. The client sends its current clan status: `0`/`1` for members, `3` for no clan; the kick path sends `0`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr updates the member status and replies with `MSG_ID_CLAN_MEMBER_STATUS_ACK`.
+
+`nStat`: the leaked 1.6 server handler ignores `nStat` and replies with `nResult 1`, `nReason 0`.
+
+**See also**
+
+- [MSG_ID_CLAN_MEMBER_STATUS_ACK](/en/server-research/protocol/clan#msg_id_clan_member_status_ack)
+
+### MSG_ID_CLAN_MEMBER_STATUS_ACK
+
+**Numeric value:** `0x4513`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shows the clan member status/action result on the clan, clan-join or clan-list screens depending on the active screen (cancel application, kick member, leave clan, accept/reject application).
+
+**UI event / message**
+
+- `取消加入軍團的申請` ("Cancelled clan join application.")
+
+- `已將%1!s!從軍團中開除` ("Kicked %1!s! from the clan.")
+
+- `從%1!s!軍團中退出` ("Left clan %1!s!.")
+
+- `接受申請` ("Accept application"); `拒絕申請` ("Reject application").
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; result code. |
+| `nReason` | int | int; failure reason (parsed by some clan screens). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr updates the member status and replies with `MSG_ID_CLAN_MEMBER_STATUS_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_MEMBER_STATUS_REQ](/en/server-research/protocol/clan#msg_id_clan_member_status_req)
+
+### MSG_ID_CLAN_LIST_MAX_COUNT_REQ
+
+**Numeric value:** `0x4514`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the clan-list maximum count. Called from clan and ranking screens.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns the clan-list max count in `MSG_ID_CLAN_LIST_MAX_COUNT_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIST_MAX_COUNT_ACK](/en/server-research/protocol/clan#msg_id_clan_list_max_count_ack)
+
+### MSG_ID_CLAN_LIST_MAX_COUNT_ACK
+
+**Numeric value:** `0x4515`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Sets the clan-list total count on the ranking tab, clan screen, or clan-list screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nSum` | int | int; total clan/entry count. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns the clan-list max count in `MSG_ID_CLAN_LIST_MAX_COUNT_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_LIST_MAX_COUNT_REQ](/en/server-research/protocol/clan#msg_id_clan_list_max_count_req)
+
+### MSG_ID_CLAN_RANK_LIST_REQ
+
+**Numeric value:** `0x4516`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the clan ranking list page. Called from ranking and clan screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nFlag` | int | int `{1, 2}`; ranking flag/category: `1` = clan-screen ranking, `2` = main ranking screen. |
+| `nPage` | int | int; 0-based page number. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns clan ranking rows in `MSG_ID_CLAN_RANK_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_RANK_LIST_ACK](/en/server-research/protocol/clan#msg_id_clan_rank_list_ack)
+
+### MSG_ID_CLAN_RANK_LIST_ACK
+
+**Numeric value:** `0x4517`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Adds/updates one clan ranking row/page on the ranking screen, clan screen, or clan-list screen.
+
+**Fields**
+
+(packed clan ranking row)
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `00` | string | string; clan name. |
+| `02` | int | int; nation/type code. |
+| `12` | int | int; clan rank/score field. |
+| `30` | string | string; secondary clan string, e.g. leader/master name. |
+| `31` | int | int; secondary rank value. |
+| `nRP` | int | int; RP value (the ranking tab reads `chClanName`/`nRank`/`nNationType`/`nSum` instead). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Fields emitted by the leaked 1.6 server for `MSG_ID_CLAN_RANK_LIST_REQ`.
+
+LobbySvr returns clan ranking rows in `MSG_ID_CLAN_RANK_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_CLAN_RANK_LIST_REQ](/en/server-research/protocol/clan#msg_id_clan_rank_list_req)
+
+### MSG_ID_CLAN_ACTION_REQ
+
+**Numeric value:** `0x451e`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Clan management action request (e.g. disband; the ACK shows the disband dialogs).
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CLAN_ACTION_ACK](/en/server-research/protocol/clan#msg_id_clan_action_ack)
+
+### MSG_ID_CLAN_ACTION_ACK
+
+**Numeric value:** `0x451f`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shows the clan management action result (disband) on the clan screen.
+
+**UI event / message**
+
+- `已解除軍團` ("Clan disbanded.")
+
+- `維修中….` ("Under maintenance...")
+
+- `有軍團成員沒有退出軍團` ("Some clan members have not left the clan.")
+
+- `解除軍團失敗. 請重新再試.` ("Clan disband failed; please try again.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; result status. |
+| `nReason` | int | int; failure reason. Client messages: clan disbanded, under maintenance, members have not left, disband failed. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CLAN_ACTION_REQ](/en/server-research/protocol/clan#msg_id_clan_action_req)
+
+### MSG_ID_CLAN_NAME_DUPL_REQ
+
+**Numeric value:** `0x4520`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Checks whether a clan name is available.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chClanName` | string | string; candidate clan name. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CLAN_NAME_DUPL_ACK](/en/server-research/protocol/clan#msg_id_clan_name_dupl_ack)
+
+### MSG_ID_CLAN_NAME_DUPL_ACK
+
+**Numeric value:** `0x4521`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shows the clan-name availability result on the clan-create screen.
+
+**UI event / message**
+
+- Available → `可使用的軍團名稱` ("Available clan name.")
+
+- Duplicate → `已存在的軍團名稱` ("Clan name already exists.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure/duplicate (`已存在的軍團名稱`), non-zero = available (`可使用的軍團名稱`). |
+| `nReason` | int | int; failure reason. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CLAN_NAME_DUPL_REQ](/en/server-research/protocol/clan#msg_id_clan_name_dupl_req)
+
+### MSG_ID_CLAN_MY_RANK_REQ
+
+**Numeric value:** `0x4522`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the player's own clan rank. Called from the ranking screen.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CLAN_MY_RANK_ACK](/en/server-research/protocol/clan#msg_id_clan_my_rank_ack)
+
+### MSG_ID_CLAN_MY_RANK_ACK
+
+**Numeric value:** `0x4523`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shows the player's clan rank on the ranking screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; result status. |
+| `chClanName` | string | string; clan name. |
+| `nRank` | int | int; clan rank. |
+| `nNation` | int | int `{1,2}`: `1` = Kronoc, `2` = Cinor (used to choose the Cinor/Kronoc icon). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CLAN_MY_RANK_REQ](/en/server-research/protocol/clan#msg_id_clan_my_rank_req)

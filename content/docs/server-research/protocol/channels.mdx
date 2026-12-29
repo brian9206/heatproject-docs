@@ -1,0 +1,896 @@
+---
+title: Channels, Chat & Notices
+description: Channel join and info, chat, whisper, shout, clan chat, announcements, system and notice messages.
+---
+
+<Callout type="warn" title="Version note">
+Message definitions come from the 1.9 client; server-side notes come from the leaked 1.6 server. `Supported version` lists the versions with evidence for each message; `Leaked 1.6 server behavior` is omitted for 1.9-only messages.
+</Callout>
+
+
+Channel selection, chat delivery, whisper/shout/clan chat and lobby notice messages handled by **LobbySvr**.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant L as LobbySvr
+  C->>L: MSG_ID_CHANNEL_INFO_REQ
+  L-->>C: MSG_ID_CHANNEL_INFO_ACK
+  C->>L: MSG_ID_CHANNEL_JOIN_REQ
+  L-->>C: MSG_ID_CHANNEL_JOIN_ACK
+  C->>L: MSG_ID_CHANNEL_PLAYER_LIST_REQ
+  L-->>C: MSG_ID_CHANNEL_PLAYER_LIST_ACK
+  C->>L: MSG_ID_CHAT_MSG_REQ
+  L-->>C: MSG_ID_CHAT_MSG_ACK
+  C->>L: MSG_ID_WHISPER_MSG_REQ
+  L-->>C: MSG_ID_WHISPER_MSG_ACK
+  C->>L: MSG_ID_SHOUT_MSG_REQ
+  L-->>C: MSG_ID_SHOUT_MSG_ACK
+  C->>L: MSG_ID_CLAN_CHAT_REQ
+  L-->>C: MSG_ID_CLAN_CHAT_ACK
+  C->>L: MSG_ID_ANNOUNCEMENT_LIST_REQ
+  L-->>C: MSG_ID_ANNOUNCEMENT_LIST_ACK
+`}
+/>
+
+
+## Messages
+
+### MSG_ID_CHANNEL_JOIN_REQ
+
+**Numeric value:** `0x4601`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests joining/switching to a channel by id and name. Called from channel screens and the channel-join ACK handling.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chChannelName` | string | string; channel name. |
+| `nChID` | int | int; channel id (`channelBase.idx`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the channel join and replies with `MSG_ID_CHANNEL_JOIN_ACK`. It also broadcasts `MSG_ID_CHANNEL_PLAYER_LIST_ACK` for the joining member and sends `MSG_ID_CHANNEL_PLAYER_LEAVE_ACK` when a member leaves.
+
+LobbySvr reads `nChID` and `chChannelName`, enforces the channel nation restriction, and replies with `MSG_ID_CHANNEL_JOIN_ACK` carrying `nStat`; a failure uses `nReason 0x41` (client shows `相同的國家方能進入軍團頻道`).
+
+**See also**
+
+- [MSG_ID_CHANNEL_JOIN_ACK](/en/server-research/protocol/channels#msg_id_channel_join_ack)
+
+### MSG_ID_CHANNEL_JOIN_ACK
+
+**Numeric value:** `0x4602`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Handles channel change/join result.
+
+- Failure with `nReason == 8` shows the channel-entry prompt; `nReason == 0x41` shows the nation-restriction error.
+- On failure it clears the stored channel name and resets the channel string.
+- On success (`nResult != 0`) stores the current channel name, reads `nStat`, and triggers the appropriate channel-change state transition (`1` or `2`) and channel screen refresh.
+
+**UI event / message**
+
+- `nResult == 0 && nReason == 8` → `您要進入 %1!s!頻道嗎?` ("Do you want to enter channel %1!s!?")
+
+- `nResult == 0 && nReason == 0x41` → `相同的國家方能進入軍團頻道` ("Only characters of the same nation can enter a clan channel.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `8` → `您要進入 %1!s!頻道嗎?`, `0x41` → `相同的國家方能進入軍團頻道`; other values = generic failure. |
+| `chChannelName` | string | string; channel name. |
+| `nStat` | int | int; channel state: `1` and `2` trigger the two channel-change state transitions; other values (e.g. `0`) cause no transition. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the channel join and replies with `MSG_ID_CHANNEL_JOIN_ACK`. It also broadcasts `MSG_ID_CHANNEL_PLAYER_LIST_ACK` for the joining member and sends `MSG_ID_CHANNEL_PLAYER_LEAVE_ACK` when a member leaves.
+
+**See also**
+
+- [MSG_ID_CHANNEL_JOIN_REQ](/en/server-research/protocol/channels#msg_id_channel_join_req)
+
+### MSG_ID_CHANNEL_INFO_REQ
+
+**Numeric value:** `0x4603`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests channel list/info. Called from the channel screen; `nType` is fixed to `0`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nType` | int | int; constant `0` in this client. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns channel info in `MSG_ID_CHANNEL_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_CHANNEL_INFO_ACK](/en/server-research/protocol/channels#msg_id_channel_info_ack)
+
+### MSG_ID_CHANNEL_INFO_ACK
+
+**Numeric value:** `0x4604`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the channel screen, adds/updates one channel list entry.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nIdx` | int | int; channel index (`channelBase.idx`). |
+| `chChannelName` | string | string; channel name. |
+| `nType` | int | int; channel type (not parsed by the 1.9 screen parser). |
+| `nUserNum` | int | int; number of users in the channel (not parsed by the 1.9 screen parser). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nType`: emitted by the leaked 1.6 server.
+
+`nUserNum`: emitted by the leaked 1.6 server.
+
+LobbySvr returns channel info in `MSG_ID_CHANNEL_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_CHANNEL_INFO_REQ](/en/server-research/protocol/channels#msg_id_channel_info_req)
+
+### MSG_ID_CHANNEL_PLAYER_LIST_REQ
+
+**Numeric value:** `0x4605`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the current channel's player/user list (empty request). Called from the lobby screen routines; the server replies with one `MSG_ID_CHANNEL_PLAYER_LIST_ACK` row per visible channel member.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr resolves the player's current channel, iterates that channel's member list (clamped to 30), and emits one `MSG_ID_CHANNEL_PLAYER_LIST_ACK` for each visible in-channel member.
+
+**See also**
+
+- [MSG_ID_CHANNEL_PLAYER_LIST_ACK](/en/server-research/protocol/channels#msg_id_channel_player_list_ack)
+
+### MSG_ID_CHANNEL_PLAYER_LIST_ACK
+
+**Numeric value:** `0x4606`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Channel player list row (add/update). On lobby screens it parses one player row, replaces any existing row with the same character name, skips the row if its name is the local character, adds the player to the channel-player list, and reindexes the rows. Other screen types ignore it.
+
+**UI event / message**
+
+- None; the lobby screen adds/updates the channel-player row.
+
+**Fields**
+
+parsed by the lobby screen (keys emitted by the leaked 1.6 server for `MSG_ID_CHANNEL_PLAYER_LIST_REQ` and channel-join broadcasts)
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `00` | string | string; player character name. Rows whose name equals the local character are not added. |
+| `01` | int64 | int64; experience. |
+| `02` | int | int; `nNationType` (`1` = Kronoc, `2` = Cinor) — selects the nation icon. |
+| `04` | int | int; body appearance index. |
+| `05` | int | int; head appearance index. |
+| `06` | int | int; face appearance index. |
+| `07` | int | int; hair appearance index. |
+| `08` | int | int; character loadout slot-4 item value. |
+| `12` | int | int; `nRank`. |
+| `20` | int | int; in-clan flag: `1` when the character is in a clan and not in the leaving/pending state; `0` when not in a clan; omitted in the leaving/pending state (client treats missing as `0`). |
+| `21` | string | string; clan name, emitted only when `20 == 1` and the clan record exists; the client displays it as `[clanName]`. |
+| `nRP` | int | int; optional rank point — the 1.9 client reads it (missing → 0); the leaked 1.6 server does not emit it. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Emitted by the `MSG_ID_CHANNEL_PLAYER_LIST_REQ` reply and by the channel-join handler for the joining player, one row per visible channel member.
+
+**See also**
+
+- [MSG_ID_CHANNEL_PLAYER_LIST_REQ](/en/server-research/protocol/channels#msg_id_channel_player_list_req)
+
+### MSG_ID_CHANNEL_PLAYER_LEAVE_ACK
+
+**Numeric value:** `0x4607`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Channel player leave notification. On lobby screens, reads `chCharName` and removes the matching player row from the channel-player list, then reindexes the remaining rows.
+
+**UI event / message**
+
+- None; the lobby screen removes the matching row from the channel-player list.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; name of the player who left/was removed from the channel. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr sends `MSG_ID_CHANNEL_PLAYER_LEAVE_ACK` with `chCharName` after removing the player from the channel member list, for example on channel leave/switch and during room-join updates.
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_CHANNEL_CREATE_REQ
+
+**Numeric value:** `0x4608`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Creates/selects a channel by name. Called from the channel screen; `nStat` is fixed to `0`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chChannelName` | string | string; channel name to create/select (empty → server substitutes `1234`). |
+| `nStat` | int | int; constant `0`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr creates/updates the channel and replies with `MSG_ID_CHANNEL_CREATE_ACK`.
+
+**See also**
+
+- [MSG_ID_CHANNEL_CREATE_ACK](/en/server-research/protocol/channels#msg_id_channel_create_ack)
+
+### MSG_ID_CHANNEL_CREATE_ACK
+
+**Numeric value:** `0x4609`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the channel screen, shows the channel creation result.
+
+**UI event / message**
+
+- Failure reason `0x34` → `已存在的頻道名稱` ("Channel name already exists.")
+
+- Success → `%1!s!頻道已建立` ("Channel %1!s! created.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x34` → `已存在的頻道名稱`; other values = generic. |
+| `chChannelName` | string | string; created/selected channel name (`%1!s!頻道已建立` on success). |
+| `nIdx` | int | int; created/selected channel id. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nIdx`: channel id emitted by the leaked 1.6 server (not parsed by the 1.9 handler).
+
+LobbySvr creates/updates the channel and replies with `MSG_ID_CHANNEL_CREATE_ACK`.
+
+**See also**
+
+- [MSG_ID_CHANNEL_CREATE_REQ](/en/server-research/protocol/channels#msg_id_channel_create_req)
+
+### MSG_ID_CHAT_MSG_REQ
+
+**Numeric value:** `0x460a`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sends a normal chat message (typed text without a command prefix, or an unrecognised slash command, in lobby chat mode).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; speaker character name. |
+| `chMsg` | string | string; chat text. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the chat packet and relays the normal chat message to the channel.
+
+**See also**
+
+- inbound [MSG_ID_CHAT_MSG_ACK](/en/server-research/protocol/channels#msg_id_chat_msg_ack) is the same-numbered received-message display (1.6 and 1.9)
+
+### MSG_ID_CHAT_MSG_ACK
+
+**Numeric value:** `0x460a`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Displays a normal chat message (1.6 and 1.9). Paired with `MSG_ID_CHAT_MSG_REQ` (same numeric id).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; speaker character name. |
+| `chMsg` | string | string; chat message text. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The same id is handled inbound as `MSG_ID_CHAT_MSG_REQ`; the ACK displays the received chat message.
+
+**See also**
+
+- [MSG_ID_CHAT_MSG_REQ](/en/server-research/protocol/channels#msg_id_chat_msg_req) (same number; request/ACK direction collision)
+
+### MSG_ID_WHISPER_MSG_REQ
+
+**Numeric value:** `0x460b`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sends a private whisper. Called from the client `/密語 ` command handler, including the sender and target names.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chFoCharName` | string | string; sender character name. |
+| `chtoCharName` | string | string; recipient character name. |
+| `chMsg` | string | string; whisper text. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr relays the whisper to the recipient as `MSG_ID_WHISPER_MSG_ACK`.
+
+**See also**
+
+- [MSG_ID_WHISPER_REJECT_ACK](/en/server-research/protocol/channels#msg_id_whisper_reject_ack)
+- inbound [MSG_ID_WHISPER_MSG_ACK](/en/server-research/protocol/channels#msg_id_whisper_msg_ack) is the same-numbered received-message display
+
+### MSG_ID_WHISPER_MSG_ACK
+
+**Numeric value:** `0x460b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Displays a private/direct message.
+
+- Reads `chFoCharName` and `chMsg`; in lobby chat mode, formats `chFoCharName + ": " + chMsg` and shows it as a colored chat line.
+- In in-game chat mode, forwards the message to the game chat display.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chFoCharName` | string | string; sender/from character name. |
+| `chMsg` | string | string; message text. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr relays the whisper to the recipient as `MSG_ID_WHISPER_MSG_ACK`.
+
+**See also**
+
+- [MSG_ID_CHAT_MSG_REQ](/en/server-research/protocol/channels#msg_id_chat_msg_req), [MSG_ID_WHISPER_MSG_REQ](/en/server-research/protocol/channels#msg_id_whisper_msg_req) (same number)
+
+### MSG_ID_SHOUT_MSG_REQ
+
+**Numeric value:** `0x460d`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sends a shout (`/吶喊 `). The client enforces a 60-second cooldown.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; speaker character name. |
+| `chMsg` | string | string; shout text. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the shout request and relays the shout message to all players.
+
+**See also**
+
+- [MSG_ID_SHOUT_MSG_ACK](/en/server-research/protocol/channels#msg_id_shout_msg_ack) — same-numbered inbound handler (no dedicated response handler)
+
+### MSG_ID_SHOUT_MSG_ACK
+
+**Numeric value:** `0x460d`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Displays a yellow shout message in chat (1.6 and 1.9). Paired with `MSG_ID_SHOUT_MSG_REQ` (same numeric id).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; speaker character name. |
+| `chMsg` | string | string; shout message text. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The same id is handled inbound as `MSG_ID_SHOUT_MSG_REQ`; the ACK displays the received shout message.
+
+**See also**
+
+- [MSG_ID_SHOUT_MSG_REQ](/en/server-research/protocol/channels#msg_id_shout_msg_req) (same number; request/ACK direction collision)
+
+### MSG_ID_PING_START_REQ
+
+**Numeric value:** `0x460e`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Starts a latency measurement (ping start). 1.6 only; 1.9 never sends it.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+
+**Leaked 1.6 server behavior**
+
+LobbySvr stores the current tick for the player (one request per 10 seconds) and replies with an empty `MSG_ID_PING_START_ACK`.
+
+**See also**
+
+- [MSG_ID_PING_START_ACK](/en/server-research/protocol/channels#msg_id_ping_start_ack)
+
+### MSG_ID_PING_START_ACK
+
+**Numeric value:** `0x460f`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Ping start acknowledgement (1.6 only; paired with `MSG_ID_PING_START_REQ`). The 1.9 client has no handler and ignores the message.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server stores the current tick for the player and sends an empty `MSG_ID_PING_START_ACK`; requests arriving less than 10 seconds after the previous one are dropped.
+
+**See also**
+
+- [MSG_ID_PING_START_REQ](/en/server-research/protocol/channels#msg_id_ping_start_req)
+
+### MSG_ID_PING_RESULT_REQ
+
+**Numeric value:** `0x4610`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Ends the ping measurement and requests the latency bucket (`nPing`). 1.6 only; 1.9 never sends it.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+
+**Leaked 1.6 server behavior**
+
+LobbySvr computes the elapsed time since the timestamp saved by `MSG_ID_PING_START_REQ`, stores the latency bucket, and replies with `MSG_ID_PING_RESULT_ACK` carrying `nPing` (`0..3` from the 100/200/300 ms thresholds).
+
+**See also**
+
+- [MSG_ID_PING_RESULT_ACK](/en/server-research/protocol/channels#msg_id_ping_result_ack)
+
+### MSG_ID_SYSTEM_MSG_ACK
+
+**Numeric value:** `0x4611`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Reads `chMSG`, constructs a UI message object, and dispatches it to the interface.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chMSG` | string | string; system message text. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_NOTICE_LINE_LIST_REQ
+
+**Numeric value:** `0x4612`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the multi-line notice/announcement text. 1.6 only; 1.9 never sends it (1.9 uses `MSG_ID_ANNOUNCEMENT_LIST_REQ` / `MSG_ID_ANNOUNCEMENT_LIST_ACK`).
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+
+**Leaked 1.6 server behavior**
+
+LobbySvr reads the multi-line notice text, splits it into lines, and replies with `MSG_ID_NOTICE_LINE_LIST_ACK` carrying `nResult 1`, `nReason 1`, `nLineNum`, and `chLine0..nLineNum-1`.
+
+**See also**
+
+- [MSG_ID_NOTICE_LINE_LIST_ACK](/en/server-research/protocol/channels#msg_id_notice_line_list_ack)
+
+### MSG_ID_NOTICE_LINE_LIST_ACK
+
+**Numeric value:** `0x4613`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Notice/announcement line batch (1.6 only; paired with `MSG_ID_NOTICE_LINE_LIST_REQ`). The lobby screen handler:
+
+- reads `nResult`; if `0`, logs the notice receive error and returns.
+- otherwise reads `nLineNum` and, for each `i` in `0..nLineNum-1`, reads `chLine%d` and appends the notice/chat line to the shared notice list. A line value of `start` clears the list and resets the banner state; `end` sets the banner state.
+- Non-lobby screens ignore the message.
+
+**UI event / message**
+
+- None; the lobby screen appends notice/announcement lines.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; `0` = failure/empty (logs the notice error), non-zero = line batch follows. |
+| `nReason` | int | int; result/reason code (leaked 1.6 server sends `1`). |
+| `nLineNum` | int | int; number of following `chLine%d` entries. |
+| `chLine%d` | string | string; notice/announcement line index `i` (`chLine0`..`chLineN-1`), split from a CRLF-delimited multi-line notice by the leaked 1.6 server. |
+
+**Supported version**
+
+- 1.6
+
+**Leaked 1.6 server behavior**
+
+On `MSG_ID_NOTICE_LINE_LIST_REQ`, LobbySvr reads the multi-line notice text, splits it into lines, and sends `MSG_ID_NOTICE_LINE_LIST_ACK` with `nResult 1`, `nReason 1`, `nLineNum` and `chLine0..nLineNum-1`.
+
+**See also**
+
+- [MSG_ID_NOTICE_LINE_LIST_REQ](/en/server-research/protocol/channels#msg_id_notice_line_list_req)
+
+### MSG_ID_PING_RESULT_ACK
+
+**Numeric value:** `0x4614`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Ping result (1.6 only; paired with `MSG_ID_PING_RESULT_REQ`). The 1.9 client has no handler and ignores the message.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nPing` | int | int `0`..`3`; latency bucket computed by the leaked 1.6 server from the ping-start to ping-result delta: `0` = &lt; 100 ms, `1` = &lt; 200 ms, `2` = &lt; 300 ms, `3` = otherwise. |
+
+**Supported version**
+
+- 1.6
+
+**Leaked 1.6 server behavior**
+
+On `MSG_ID_PING_RESULT_REQ`, LobbySvr computes the elapsed time since the timestamp saved by the ping-start handler, stores the bucket, and replies with `MSG_ID_PING_RESULT_ACK` carrying `nPing`.
+
+**See also**
+
+- [MSG_ID_PING_RESULT_REQ](/en/server-research/protocol/channels#msg_id_ping_result_req)
+
+### MSG_ID_CLAN_CHAT_REQ
+
+**Numeric value:** `0x4618`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sends a clan chat message (`/軍團 `) when the character is in a clan and clan status is below 2.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; speaker character name. |
+| `chMsg` | string | string; clan chat text. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- inbound [MSG_ID_CLAN_CHAT_ACK](/en/server-research/protocol/channels#msg_id_clan_chat_ack) is the same-numbered received-message display
+
+### MSG_ID_CLAN_CHAT_ACK
+
+**Numeric value:** `0x4618`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Displays a clan chat message.
+
+- Reads `chCharName` and `chMsg`; in lobby chat mode, formats `chCharName + ": " + chMsg` and shows a colored chat line.
+- In in-game chat mode, forwards the message to the game chat display.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; speaker name. |
+| `chMsg` | string | string; message text. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CLAN_CHAT_REQ](/en/server-research/protocol/channels#msg_id_clan_chat_req) (same number; request/ACK direction collision)
+
+### MSG_ID_WHISPER_REJECT_ACK
+
+**Numeric value:** `0x4619`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Whisper send rejection acknowledgement. Paired with `MSG_ID_WHISPER_MSG_REQ` (not `MSG_ID_CLAN_CHAT_REQ`).
+
+- In lobby chat mode with `nResult == 0`, displays the failure notice with `chCharName` as a red chat/system line.
+- In in-game chat mode, forwards it to the game chat display.
+
+**UI event / message**
+
+- Lobby chat mode and `nResult == 0` → `無法傳送密語給%1!s!` ("Cannot send a whisper to %1!s!.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `chCharName` | string | string; character name associated with the failed send. `nResult == 0` in lobby chat mode shows `無法傳送密語給%1!s!`. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_WHISPER_MSG_REQ](/en/server-research/protocol/channels#msg_id_whisper_msg_req)
+
+### MSG_ID_ANNOUNCEMENT_LIST_REQ
+
+**Numeric value:** `0x461a`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the lobby announcement lines (empty request). Called when the lobby announcement/chat UI component refreshes.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_ANNOUNCEMENT_LIST_ACK](/en/server-research/protocol/channels#msg_id_announcement_list_ack)
+
+### MSG_ID_ANNOUNCEMENT_LIST_ACK
+
+**Numeric value:** `0x461b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Receives one lobby announcement line (`chChat`) and displays it.
+
+- `nColor` selects the text color: `0` = white, `1` = red, `2` = green, `3` = blue.
+- If `nResult == 0` it reads `nReason` and does not display the line.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure (not displayed), non-zero = success. |
+| `nReason` | int | int; failure code. |
+| `chChat` | string | string; announcement line text. |
+| `nListNum` | int | int; announcement line/list index. |
+| `nAtNum` | int | int; announcement line/position index. |
+| `nColor` | int | int `{0,1,2,3}`: `0` = white, `1` = red, `2` = green, `3` = blue. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_ANNOUNCEMENT_LIST_REQ](/en/server-research/protocol/channels#msg_id_announcement_list_req)
+
+### MSG_ID_NOTICE_MSG_ACK
+
+**Numeric value:** `0x461d`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Reads `chMSG` and displays it as a red notice/system line.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chMSG` | string | string; notice text. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).

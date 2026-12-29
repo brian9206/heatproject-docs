@@ -1,0 +1,15 @@
+{
+  "title": "Network Protocol",
+  "defaultOpen": true,
+  "pages": [
+    "overview",
+    "auth",
+    "characters",
+    "inventory",
+    "skills",
+    "clan",
+    "channels",
+    "game-rooms",
+    "doobic-server"
+  ]
+}

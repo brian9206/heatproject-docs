@@ -15,7 +15,7 @@ Shared domain enums across these tables:
 - `CharMain.nStat` (`int`): `0` = active character; `1` = soft-deleted (set with `tDelete`, handled by `DeleteCharWeekly` after 7 days). Procedures such as `GetExpOfAccount` and `CharRankDay` filter on `nStat = 0`.
 - `nClanID` + `nClanStat`: `nClanID = -1` means no clan; when linked to a clan, `nClanStat` is `0` regular member, `1` clan master, `2` join-wait applicant.
 
-Deleted-character archives (`CharMainLog`, `CharInvenLog`, `CharSkillLog`, `CharMedalLog`) are on the [Deletion Archives](/en/database/heatsvr-archives) page. Character procedure parameter lists and exact SQL effects are on [Stored Procedures](/en/database/stored-procedures).
+Deleted-character archives (`CharMainLog`, `CharInvenLog`, `CharSkillLog`, `CharMedalLog`) are on the [Deletion Archives](/en/server-research/database/heatsvr-archives) page. Character procedure parameter lists and exact SQL effects are on [Stored Procedures](/en/server-research/database/stored-procedures).
 
 ## Character Master & Inventory/Skill/Medal Tables
 
@@ -245,7 +245,7 @@ Per-character medal list. Fixed **10** medal-slot columns `nMedalID00`–`nMedal
 | `nMedalID09` | `int` | NOT NULL | `-1` | — | Medal slot `9` (`nMedalID09`): medal ID for medal position `9` (slots `0`–`9` in total). `-1` (schema default) means empty slot; non-negative values reference medal definition IDs. |
 | `nCharID` | `int` | NULL | `-1` | — | Numeric character ID (`nCharID`, default `-1` in schema; maintained by `idxreset` to match `CharMain.nCharID`). |
 
-`medalbase` (medal definition catalogue referenced by queries) is absent from `db/heatsvr_2014.bak` — its known columns are documented on [Shop, Lobby & Misc](/en/database/heatsvr-items-lobby#medalbase).
+`medalbase` (medal definition catalogue referenced by queries) is absent from `db/heatsvr_2014.bak` — its known columns are documented on [Shop, Lobby & Misc](/en/server-research/database/heatsvr-items-lobby#medalbase).
 
 ## Character Change Audit Logs
 

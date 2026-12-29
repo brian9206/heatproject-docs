@@ -1,5 +1,5 @@
 ---
-title: Server Architecture
+title: Architecture Overview
 description: Overview of each service process, communication port, database, and their relationships.
 ---
 
@@ -115,6 +115,8 @@ DoobicServer is the application-layer wrapper for the game server; the actual ne
 - Does not access the database directly; all scores, experience, rankings, and guild results are persisted to `heatsvr` via LobbySvr.
 - Lifecycle: automatically exits 2 minutes after no one joins; on shutdown, stops the engine tick, notifies LobbySvr and LaunchSvr, and exits after a timeout.
 - The bundled game object module handles weapon/ammo purchases, rounds, bombs, chat, trading, friends, medals, skills/classes, and respawning; the item list defines weapons and character items.
+
+See [DoobicServer](/en/server-research/architecture/doobic-server) for the process logic, engine hosting, control connections, command channel and shutdown lifecycle.
 
 ### Starter and ServiceManager — Service control and management
 

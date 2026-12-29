@@ -13,7 +13,7 @@ description: "`authsvr` database: accounts, session tables, legacy auth tables a
 - **Session table (`AuthLog` in `authsvr`):** session audit rows with `idx` identity (**no PK**), `nUniqID`, `chCharName`, `nLobbySvrID`, `chConnectIP` and `tConnect`/`tDisconnect` timestamps. An open session has **`tDisconnect = 0`** (`1900-01-01 00:00:00`); closing a session sets `tDisconnect = GETDATE()`. Managed by `NewSetLogChar`, `NewSetAuthLogOutChar`, `NewLogOutUser`, `LogOutAccount`, `SetAccountChar`, `ResetnUniqID`, `ResetAuthLog` and `ResetLobbySvr`.
 - **Closed-session archive (`AuthLogOut`):** composite PK `(idx, nUniqID, chAccount, tDisconnect, nLobbySvrID)`. Receives closed-session rows from `NewSetAuthLogOutChar` and copied unarchived `nUniqID` rows from `ResetAuthLog` / `ResetLobbySvr`.
 
-**Important name-collision warning:** `heatsvr` **also** contains a table named `AuthLog` with a **completely different 7-column layout** (`chAccount` PK, `nstat` online flag, `nPayType`, `nhy`, `tConnect`, `tDisconnect`, `chConnectIP` — see [heatsvr — Shop, Lobby & Misc](/en/database/heatsvr-items-lobby)). Unqualified `AuthLog` in a SQL statement always refers to the `AuthLog` in that statement's current database. Similarly, `HEATGAME_LOGIN_CHN` and `HEATGAME_LOGOUT_CHN` exist in **both** `authsvr` and `heatsvr` with different bodies — see [Stored Procedures](/en/database/stored-procedures).
+**Important name-collision warning:** `heatsvr` **also** contains a table named `AuthLog` with a **completely different 7-column layout** (`chAccount` PK, `nstat` online flag, `nPayType`, `nhy`, `tConnect`, `tDisconnect`, `chConnectIP` — see [heatsvr — Shop, Lobby & Misc](/en/server-research/database/heatsvr-items-lobby)). Unqualified `AuthLog` in a SQL statement always refers to the `AuthLog` in that statement's current database. Similarly, `HEATGAME_LOGIN_CHN` and `HEATGAME_LOGOUT_CHN` exist in **both** `authsvr` and `heatsvr` with different bodies — see [Stored Procedures](/en/server-research/database/stored-procedures).
 
 ## Core Account & Session Tables
 
@@ -191,4 +191,4 @@ Korean EMS/SMS gateway transmission queue **referenced by procedure `authsvr.Cal
 | `tran_date` | `datetime (inferred)` | unknown | — | — | Enqueue timestamp (`getdate()` inserted by `CallDacom` — time the alert SMS request was queued). |
 | `tran_msg` | `varchar/nvarchar (inferred)` | unknown | — | — | SMS message text. `CallDacom` inserts `서버에 이상이 있습니다` (Korean phrase meaning "there is a problem on the server"). |
 
-All 17 `authsvr` user stored procedures are documented on the [Stored Procedures](/en/database/stored-procedures) page.
+All 17 `authsvr` user stored procedures are documented on the [Stored Procedures](/en/server-research/database/stored-procedures) page.

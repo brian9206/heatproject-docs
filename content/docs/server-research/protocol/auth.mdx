@@ -1,0 +1,361 @@
+---
+title: Authentication & Lobby Selection
+description: AuthSvr login, lobby-server list and selection, lobby authentication, keepalive and user count messages.
+---
+
+<Callout type="warn" title="Version note">
+Message definitions come from the 1.9 client; server-side notes come from the leaked 1.6 server. `Supported version` lists the versions with evidence for each message; `Leaked 1.6 server behavior` is omitted for 1.9-only messages.
+</Callout>
+
+
+Messages exchanged with **AuthSvr** during account login and lobby-server selection, then with **LobbySvr** for lobby session establishment, keepalive and user counts.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant A as AuthSvr
+  participant L as LobbySvr
+  C->>L: MSG_ID_USER_COUNT_REQ
+  L-->>C: MSG_ID_USER_COUNT_ACK
+  C->>A: MSG_ID_LOGIN_AUTH_REQ
+  A-->>C: MSG_ID_LOGIN_AUTH_ACK
+  C->>A: MSG_ID_LOBBY_LIST_INFO_REQ
+  A-->>C: MSG_ID_LOBBY_LIST_INFO_ACK per lobby
+  C->>L: MSG_ID_LOBBY_AUTH_REQ
+  L-->>C: MSG_ID_LOBBY_AUTH_ACK
+  L-->>C: MSG_ID_LOBBY_STATUS_ACK server push
+  C->>L: MSG_ID_LOBBY_KEEPALIVE_REQ every 10 s
+`}
+/>
+
+The 1.9 client sends `nProVer 0x410`; the leaked 1.6 server's LobbySvr accepts only `0x409` and replies `nReason 0x35` otherwise. A 1.9-compatible server must accept `0x410`.
+
+
+## Messages
+
+### MSG_ID_USER_COUNT_REQ
+
+**Numeric value:** `0x3016`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the current lobby user count. The client sends this without a direct UI caller; the paired ACK only logs `nUserCount`.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr counts connected users and replies with `MSG_ID_USER_COUNT_ACK` carrying `nUserCount`.
+
+**See also**
+
+- [MSG_ID_USER_COUNT_ACK](/en/server-research/protocol/auth#msg_id_user_count_ack)
+
+### MSG_ID_USER_COUNT_ACK
+
+**Numeric value:** `0x3017`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Logs the current lobby user count.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nUserCount` | int | int; current number of connected users on the lobby server (non-negative). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr counts connected users and replies with `MSG_ID_USER_COUNT_ACK` carrying `nUserCount`.
+
+**See also**
+
+- [MSG_ID_USER_COUNT_REQ](/en/server-research/protocol/auth#msg_id_user_count_req)
+
+### MSG_ID_LOGIN_AUTH_REQ
+
+**Numeric value:** `0x4103`
+
+**Direction:** Client → AuthSvr
+
+**Description**
+
+Logs the account in to AuthSvr. Sent by the launcher/login flow. `nProVer` is fixed to `0x410`; `nAuthType` comes from the client config; `lCrc` is the launch/CRC string.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chUserID` | string | string; account id (looked up as `accountmain.chaccountname`). Any UTF-16 string; empty/missing → login fails. |
+| `chUserPW` | string | string; account password. Any UTF-16 string. |
+| `nProVer` | int | int; client 1.9 always sends `0x410`. |
+| `nAuthType` | int | int enum `{1, 2}`: launcher sends `1` when its launch-info numeric field is `0`, otherwise `2`. |
+| `nUserNum` | int | int; launcher sequence number (that same launch-info numeric value, or `0`); any int. |
+| `lCrc` | string | string; launch/CRC signature (e.g. `lCRC` in `lobbysvr.ini`). Any UTF-16 string. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+AuthSvr authenticates `chUserID`/`chUserPW` and replies with `MSG_ID_LOGIN_AUTH_ACK` carrying `nResult`/`nReason`.
+
+`nProVer`: AuthSvr reads it but does not compare it.
+
+`nAuthType`: AuthSvr branches on `nAuthType == 1` (special login path).
+
+**See also**
+
+- [MSG_ID_LOGIN_AUTH_ACK](/en/server-research/protocol/auth#msg_id_login_auth_ack)
+
+### MSG_ID_LOGIN_AUTH_ACK
+
+**Numeric value:** `0x4104`
+
+**Direction:** AuthSvr → Client
+
+**Description**
+
+Handles the AuthSvr login response. Failure logs the error and shows an internal disconnect message. Success logs `auth server Logined!!!` and advances the client login flow.
+
+**UI event / message**
+
+- Auth failure → `與伺服器斷線，請稍後再試` ("Disconnected from server; please try again later.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; `0` = authentication failure, non-zero = success. |
+| `nReason` | int | int; authentication error code (client only logs it; any non-zero value = failure detail). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: AuthSvr emits its internal authentication status code.
+
+AuthSvr authenticates `chUserID`/`chUserPW` and replies with `MSG_ID_LOGIN_AUTH_ACK` carrying `nResult`/`nReason`.
+
+**See also**
+
+- [MSG_ID_LOGIN_AUTH_REQ](/en/server-research/protocol/auth#msg_id_login_auth_req)
+
+### MSG_ID_LOBBY_LIST_INFO_REQ
+
+**Numeric value:** `0x4105`
+
+**Direction:** Client → AuthSvr
+
+**Description**
+
+Requests lobby-server list/world information for `nWdID`. The client first clears its cached lobby list and then requests the info for the given world id.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nWdID` | int | int; world/server id to query on AuthSvr. Any int. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+AuthSvr answers with `MSG_ID_LOBBY_LIST_INFO_ACK` lobby-server entries (name, IP, port, status, user counts).
+
+`nWdID`: the AuthSvr handler replies with the full configured lobby list and does not filter by it.
+
+**See also**
+
+- [MSG_ID_LOBBY_LIST_INFO_ACK](/en/server-research/protocol/auth#msg_id_lobby_list_info_ack)
+
+### MSG_ID_LOBBY_LIST_INFO_ACK
+
+**Numeric value:** `0x4106`
+
+**Direction:** AuthSvr → Client
+
+**Description**
+
+Receives one lobby server entry and adds or updates it in the lobby server list screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chLobbyName` | string | string; lobby server display name. |
+| `chLobbyIP` | string | string; lobby server address/host. |
+| `nLobbyPort` | int | int `1`..`65535`; lobby TCP port. |
+| `nLobbyStat` | int | int; lobby server status code (displayed by the client, no client-side branching; any int). |
+| `nUserCount` | int | int; connected users on that server (non-negative). |
+| `nMaxUserCount` | int | int; capacity (non-negative; `>= nUserCount`). |
+| `nLobbyGrade` | int | int; lobby grade/rank value; optional (defaults to 0 if absent). |
+| `nLobbyGradeMin` | int | int; minimum grade required; optional (client defaults to 0). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nLobbyGrade`: the AuthSvr does not send it; client defaults to 0.
+
+AuthSvr emits the first six keys per lobby entry, one `MSG_ID_LOBBY_LIST_INFO_ACK` packet per configured lobby server.
+
+**See also**
+
+- [MSG_ID_LOBBY_LIST_INFO_REQ](/en/server-research/protocol/auth#msg_id_lobby_list_info_req)
+
+### MSG_ID_LOBBY_AUTH_REQ
+
+**Numeric value:** `0x4107`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Logs the client in to the selected LobbySvr. It reuses the account id, protocol version and launch CRC from the AuthSvr login step.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chUserID` | string | string; account id (same account authenticated by `MSG_ID_LOGIN_AUTH_REQ`). |
+| `nProVer` | int | int; client 1.9 always sends `0x410`. |
+| `lCrc` | string | string; CRC/launch signature string reused from the AuthSvr login step. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr validates `chUserID`/`nProVer`/`lCrc`, binds the session and replies with `MSG_ID_LOBBY_AUTH_ACK`.
+
+`nProVer`: the LobbySvr handler only accepts `0x409`, returning `nReason 0x35` otherwise.
+
+**See also**
+
+- [MSG_ID_LOBBY_AUTH_ACK](/en/server-research/protocol/auth#msg_id_lobby_auth_ack)
+
+### MSG_ID_LOBBY_AUTH_ACK
+
+**Numeric value:** `0x4108`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Handles the lobby-server login result.
+
+- On success (`nResult != 0`): logs success, stops the auth connection and requests the character list. If the request fails it logs and shows the disconnect message.
+- On failure (`nResult == 0`): reads `nReason`. If `nReason != 0x5b`, shows the disconnect message. If `nReason == 0x5b` (wrong level/rank), logs the error, tears down the auth connection, shows the wrong-level message, and records the failure state.
+
+**UI event / message**
+
+- Failure with any reason except `0x5b` → `與伺服器斷線，請稍後再試` ("Disconnected from server; please try again later.")
+
+- Failure with `nReason == 0x5b` (wrong level) → `因為階級不符，所以無法連線該伺服器。` ("Cannot connect to that server because your rank does not match.")
+
+- Success but character-list request fails → the disconnect message.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; `0` = lobby login failure, non-zero = success. |
+| `nReason` | int | int; failure reason. `0x5b` = wrong level/rank (shows the wrong-level message); any other non-zero → disconnect message. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: LobbySvr sends `0x35` for a protocol-version mismatch.
+
+LobbySvr validates `chUserID`/`nProVer`/`lCrc`, binds the session and replies with `MSG_ID_LOBBY_AUTH_ACK`.
+
+**See also**
+
+- [MSG_ID_LOBBY_AUTH_REQ](/en/server-research/protocol/auth#msg_id_lobby_auth_req)
+
+### MSG_ID_LOBBY_STATUS_ACK
+
+**Numeric value:** `0x4109`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Status handler for the lobby connection. Only reacts when `nResult != 0`; if `nReason == 0x15`, queues a duplicate-login notice. Otherwise no-op.
+
+**UI event / message**
+
+- `nResult != 0 && nReason == 0x15` → `使用相同帳號連線會自動終止遊戲` ("Logging in with the same account will automatically terminate the game.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; must be non-zero to be processed. |
+| `nReason` | int | int; `0x15` triggers the duplicate-login notice; other values are ignored. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_LOBBY_KEEPALIVE_REQ
+
+**Numeric value:** `0x410b`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Empty keepalive message. The client's lobby timer sends it every 10 seconds while the connection is alive, with an empty payload.
+
+**Fields**
+
+none (empty keepalive payload).
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- none documented in the 1.9 message dispatcher.

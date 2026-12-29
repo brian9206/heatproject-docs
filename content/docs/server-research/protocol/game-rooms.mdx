@@ -1,0 +1,1340 @@
+---
+title: Game Rooms, Waiting Room & Match
+description: Game-room create/list/modify/join, waiting room, team, ready state, start game, address, logout and exit messages.
+---
+
+<Callout type="warn" title="Version note">
+Message definitions come from the 1.9 client; server-side notes come from the leaked 1.6 server. `Supported version` lists the versions with evidence for each message; `Leaked 1.6 server behavior` is omitted for 1.9-only messages.
+</Callout>
+
+
+Game-room listing and entry, waiting-room state, team and ready changes, match start, game-server address and logout/exit messages handled by **LobbySvr**.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant L as LobbySvr
+  participant G as Game Server
+  C->>L: MSG_ID_GAME_ROOM_LIST_REQ
+  L-->>C: MSG_ID_GAME_ROOM_LIST_ACK
+  C->>L: MSG_ID_GAME_ROOM_JOIN_REQ
+  L-->>C: MSG_ID_GAME_ROOM_JOIN_ACK
+  L-->>C: MSG_ID_WAITING_ROOM_INFO_ACK
+  C->>L: MSG_ID_TEAM_CHANGE_REQ
+  L-->>C: MSG_ID_TEAM_CHANGE_ACK
+  L-->>C: MSG_ID_TEAM_CHANGE_NOTIFY_ACK
+  C->>L: MSG_ID_READY_STATE_REQ
+  L-->>C: MSG_ID_READY_STATE_ACK
+  L-->>C: MSG_ID_WAITING_ROOM_SLOT_ACK
+  C->>L: MSG_ID_START_GAME_REQ
+  L-->>C: MSG_ID_START_GAME_ACK
+  L-->>C: MSG_ID_GAME_SERVER_ADDR_ACK
+  C->>L: MSG_ID_GAME_ENTER_REQ
+  L-->>C: MSG_ID_GAME_ENTER_ACK
+  C->>G: connect
+  C->>L: MSG_ID_LOGOUT_REQ
+  L-->>C: MSG_ID_LOGOUT_ACK
+`}
+/>
+
+
+## Messages
+
+### MSG_ID_GAME_ROOM_CREATE_REQ
+
+**Numeric value:** `0x4701`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Creates a game room. Normal variant (`nClanGame=0`, from the server-create screen); clan variant (`nClanGame=1`, from the clan-server-create screen).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nClanGame` | flag | flag `{0, 1}`: `0` = normal room, `1` = clan room. |
+| `nType` | int | int `{0, 1}` in the normal variant: `0` = open room, `1` = password-protected room (the UI sets `1` when its password field is active). `chPW` is only read when `nType == 1`. |
+| `chGameName` | string | string; room name, 1–15 characters (client rejects empty/too long). |
+| `chOtherClan` | string | string; opponent clan name (clan variant only; server defaults missing to `none`). |
+| `nMapID` | int | int; map id from the client map table (see the `nMapID` list in the value-domains section). |
+| `nMaxPl` | int | int; maximum players, `2`..`24`. |
+| `nRound` | int | int; round count, client clamps to `6`..`10`. |
+| `nMaxKill` | int | int; kill limit, client clamps to `10`..`100`; `0` = no kill limit in the fixed clan setup. |
+| `nTeamChange` | flag | flag `{0, 1}`. |
+| `nFriendyF` | flag | flag `{0, 1}` (clan variant only). |
+| `nClanMD` | flag | flag `{0, 1}` (clan variant only; client sets `1` on the configurable clan branch, `0` on the fixed branch). |
+| `nKind` | int | int; room kind (clan variant only; shipped client sends `0`). |
+| `nMinLevel` | int | int; minimum character level `0`..`18`, or `-1` = no bound. |
+| `nMaxLevel` | int | int; maximum character level `0`..`18`, or `-1` = no bound. |
+| `nAutoBln` | flag | flag `{0, 1}` (normal variant only). |
+| `nBlockGame` | flag | flag `{0, 1}` (normal variant only; block-join/private flag). |
+| `chPW` | string | string; room password. Only sent when `nType != 0` (normal variant) / `nType != 1` guard in clan builder; may be absent. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr creates the room and replies with `MSG_ID_GAME_ROOM_CREATE_ACK`.
+
+`nType`: the leaked 1.6 server rejects `nType == 1` when its lobby encryption-permission setting is not enabled, with `nReason 0x22`.
+
+`nMaxPl`: out of range → `nReason 0x25`.
+
+`nMaxLevel`: the server checks the creator's level only when `nMinLevel != -1` (out of range → `nReason 0x20`).
+
+Failure codes: `0x25` (bad `nMaxPl` / room alloc fail), `0x42` (clan preconditions), `0x22` (`nType == 1` not allowed), `0x20` (level range). On success `MSG_ID_GAME_ROOM_CREATE_ACK` returns `nResult 1` and carries the new room id in `nReason`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_CREATE_ACK](/en/server-research/protocol/game-rooms#msg_id_game_room_create_ack)
+
+### MSG_ID_GAME_ROOM_CREATE_ACK
+
+**Numeric value:** `0x4702`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of creating a game room, shown on the normal or clan room-create screen.
+
+**UI event / message**
+
+- `已超過能夠開設的遊戲室數量` ("Exceeded maximum number of rooms that can be opened"), `無權限使用遊戲室加密` ("No permission to use room password.")
+
+- Same two messages plus `不存在的軍團名稱` ("Non-existent clan name.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; failure reason (`0x25` bad `nMaxPl`/room alloc, `0x42` clan preconditions, `0x22` `nType == 1` not allowed, `0x20` level range). Client messages on failure include `已超過能夠開設的遊戲室數量`, `無權限使用遊戲室加密`, `不存在的軍團名稱`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: On success the leaked 1.6 server puts the new **room id** in `nReason` instead of 0.
+
+LobbySvr creates the room and replies with `MSG_ID_GAME_ROOM_CREATE_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_CREATE_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_create_req)
+
+### MSG_ID_GAME_ROOM_LIST_REQ
+
+**Numeric value:** `0x4703`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests a game-room list page. Called from room-list screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nMapID` | int | int; map filter, `-1` = all maps, otherwise a map id from the client map table. |
+| `nType` | int | int; room-type filter (room mode/type value from the screen). |
+| `nPage` | int | int; 0-based page number. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr streams room-list pages in `MSG_ID_GAME_ROOM_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_LIST_ACK](/en/server-research/protocol/game-rooms#msg_id_game_room_list_ack)
+
+### MSG_ID_GAME_ROOM_LIST_ACK
+
+**Numeric value:** `0x4704`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Adds one room-list row to the normal or clan game-room list screen.
+
+**Fields**
+
+(packed room-list row; one room per packet)
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `02` | int | int; room id/number. |
+| `01` | string | string; room name. |
+| `03` | string | string; secondary room string. |
+| `04` | int | int; `nType` (`0` = open, `1` = password-protected). |
+| `05` | int | int; `nMapID` (client map-table id). |
+| `06` | int | int; `nMaxPl` (`2`..`24`). |
+| `07` | int | int; `nRound` (`6`..`10`). |
+| `08` | int | int; `nMaxKill` (`10`..`100`, or `0`). |
+| `09` | flag | flag `{0,1}`; `nBlockGame`. |
+| `10` | flag | flag `{0,1}`; `nAutoBln`. |
+| `12` | int | int; `nMinLevel` (`-1` or `0`..`18`). |
+| `13` | int | int; `nMaxLevel` (`-1` or `0`..`18`). |
+| `14` | int | int; unnamed room field (stable server value). |
+| `15` | int | int; unnamed room field. |
+| `16` | flag | flag `{0,1}`; `nTeamChange`. |
+| `17` | flag | flag `{0,1}`; `nFriendyF`. |
+| `20` | flag | flag `{0,1}`; `nClanMD`. |
+| `21` | int | int; `nKind` (`0` in shipped client). |
+| `23` | flag | flag `{0,1}`; `nClanGame` (clan-game room flag). |
+| `31` | string | string; clan-side room string. |
+| `32` | string | string; clan-side room string. |
+| `40` | int | int; presence gate — when non-zero the client reads `41`. |
+| `41` | string | string; optional room string (present when `40 != 0`). |
+| `00` | — | not part of the 1.9 `MSG_ID_GAME_ROOM_LIST_ACK` row (it appears only in `MSG_ID_GAME_ROOM_INFO_ACK`). |
+| `chPW` | — | not part of the 1.9 `MSG_ID_GAME_ROOM_LIST_ACK` row: the 1.9 parser does not read `chPW` (that key belongs to `MSG_ID_GAME_ROOM_INFO_ACK`). The 1.9 room-list screen parser reads only `01`–`16`, `40`, `41`; the clan-screen variant additionally reads `20`, `21`, `23`, `31`, `32`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Packed emitter for `MSG_ID_GAME_ROOM_LIST_REQ`.
+
+`00`: neither the 1.9 screen parsers nor the leaked 1.6 server emitter use it.
+
+LobbySvr streams room-list pages in `MSG_ID_GAME_ROOM_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_LIST_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_list_req)
+
+### MSG_ID_GAME_ROOM_MODIFY_REQ
+
+**Numeric value:** `0x4705`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Modifies an existing game room's settings. Normal variant (`nClanGame=0`); clan variant (`nClanGame=1`).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nClanGame` | flag | flag `{0, 1}`: `0` = normal variant, `1` = clan variant. |
+| `nType` | int | int `{0, 1}`: `0` = open room, `1` = password-protected room (same convention as `MSG_ID_GAME_ROOM_CREATE_REQ`). |
+| `chGameName` | string | string; room name, 1–15 chars. |
+| `chOtherClan` | string | string; opponent clan name (clan variant only). |
+| `nMapID` | int | int; map-table id. |
+| `nMaxPl` | int | int `2`..`24`. |
+| `nRound` | int | int `6`..`10`. |
+| `nMaxKill` | int | int `10`..`100` (or `0` = no limit in clan fixed setup). |
+| `nTeamChange` | flag | flag `{0, 1}`. |
+| `nFriendyF` | flag | flag `{0, 1}` (clan variant only). |
+| `nClanMD` | flag | flag `{0, 1}` (clan variant only). |
+| `nKind` | int | int; room kind (`0` in shipped client). |
+| `nMinLevel` | int | int `-1` or `0`..`18`. |
+| `nMaxLevel` | int | int `-1` or `0`..`18`. |
+| `nAutoBln` | flag | flag `{0, 1}` (normal variant only). |
+| `nBlockGame` | flag | flag `{0, 1}` (normal variant only). |
+| `chPW` | string | string; room password (sent when `nType != 0`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr modifies the room and replies with `MSG_ID_GAME_ROOM_MODIFY_ACK`.
+
+Failure `nReason 0x22` for an invalid type combination; on success the reply also emits the room-info row fields.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_MODIFY_ACK](/en/server-research/protocol/game-rooms#msg_id_game_room_modify_ack)
+
+### MSG_ID_GAME_ROOM_MODIFY_ACK
+
+**Numeric value:** `0x4706`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of modifying room settings. Updates or closes the room settings UI on the room-create, clan room-create, or waiting-room screen.
+
+**UI event / message**
+
+- `無權限使用遊戲室加密` ("No permission to use room password.")
+
+- `遊戲室長變更` ("Room host changed"), `成為新的遊戲室長` ("You became the new room host.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; failure code (`0x22` observed). |
+
+- Client waiting-room messages: `無權限使用遊戲室加密`, `遊戲室長變更`, `成為新的遊戲室長`.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+On success the reply also emits the full room-info row (same fields as `MSG_ID_GAME_ROOM_LIST_ACK` / `MSG_ID_GAME_ROOM_INFO_ACK`).
+
+LobbySvr modifies the room and replies with `MSG_ID_GAME_ROOM_MODIFY_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_MODIFY_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_modify_req)
+
+### MSG_ID_GAME_ROOM_JOIN_REQ
+
+**Numeric value:** `0x4707`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests joining a game room by index with a password. Called from room list and chat screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nIdx` | int | int; room index (`0`-based room slot in the server room table). |
+| `chPW` | string | string; room password (empty string for an open room). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr moves the player into the room, replies with `MSG_ID_GAME_ROOM_JOIN_ACK` and sends the waiting-room info, rank-change and channel-player-leave updates (`MSG_ID_WAITING_ROOM_INFO_ACK`, `MSG_ID_RANK_CHANGE_ACK`, `MSG_ID_CHANNEL_PLAYER_LEAVE_ACK`).
+
+Failure codes: `0x14`, `0x1a`, `0x20`, `0x26`, `0x48` (room missing / level / clan checks).
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_JOIN_ACK](/en/server-research/protocol/game-rooms#msg_id_game_room_join_ack)
+
+### MSG_ID_GAME_ROOM_JOIN_ACK
+
+**Numeric value:** `0x4708`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of joining/entering a room. On lobby-related screens, forwards the message to the active screen handler (screen-specific refresh/error display).
+
+**UI event / message**
+
+- None in the dispatcher; the active screen handles the message and its UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| Raw parser | — | No fields parsed by the dispatcher — the active screen handles the message (screen-specific). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr moves the player into the room, replies with `MSG_ID_GAME_ROOM_JOIN_ACK` and sends the waiting-room info, rank-change and channel-player-leave updates.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_JOIN_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_join_req)
+
+### MSG_ID_LOGOUT_REQ
+
+**Numeric value:** `0x4709`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests logout/disconnect from the lobby. Sent from shop and waiting-room screen handlers.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr ends the session/user row and replies with `MSG_ID_LOGOUT_ACK` (plus waiting-room player-leave and notice messages).
+
+**See also**
+
+- [MSG_ID_LOGOUT_ACK](/en/server-research/protocol/game-rooms#msg_id_logout_ack)
+
+### MSG_ID_LOGOUT_ACK
+
+**Numeric value:** `0x470a`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of logout/exit request.
+
+- On shop, lobby and waiting-room screens, forwards the message to the screen's handler.
+- Otherwise reads `nResult`; if non-zero, performs the client logout/exit transition.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; non-zero triggers the client logout/exit transition. On shop/lobby/waiting-room screens the message is forwarded to the screen instead. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr ends the session/user row and replies with `MSG_ID_LOGOUT_ACK` (plus waiting-room player-leave and notice messages).
+
+**See also**
+
+- [MSG_ID_LOGOUT_REQ](/en/server-research/protocol/game-rooms#msg_id_logout_req)
+
+### MSG_ID_WAITING_ROOM_INFO_REQ
+
+**Numeric value:** `0x470b`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the current waiting-room state (empty request). Called from the waiting-room screen.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns waiting-room state rows in `MSG_ID_WAITING_ROOM_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_WAITING_ROOM_INFO_ACK](/en/server-research/protocol/game-rooms#msg_id_waiting_room_info_ack)
+
+### MSG_ID_WAITING_ROOM_INFO_ACK
+
+**Numeric value:** `0x470c`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the waiting-room screen, updates the current waiting-room state (one packet per player row).
+
+**UI event / message**
+
+- `%1!s!進入等待室` ("%1!s! entered the waiting room.")
+
+**Fields**
+
+(packed waiting-room player row; one row per player in the room)
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `00` | string | string; character name. |
+| `01` | int64 | int64; `nExp`. |
+| `02` | int | int; `nNationType` (`1` = Kronoc, `2` = Cinor). |
+| `03` | int | int; `nTeam`: `1` or `2`; `0xff` = unassigned. |
+| `04` | int | int; `nBodyType`. |
+| `05` | int | int; `nHeadType`. |
+| `06` | int | int; `nFaceType`. |
+| `07` | int | int; `nHairType`. |
+| `08` | int | int; character loadout slot-4 item value. |
+| `09` | int | int; ready state (`0`/`1`). |
+| `10` | int | int; game-enter/confirm flag (`0`/`1`; set by `MSG_ID_GAME_ENTER_REQ`). |
+| `11` | int | int; additional server field, not read by the 1.9 waiting-room parser. |
+| `12` | int | int; `nRank`. |
+| `20` | flag | flag `{0,1}`; whether `21` follows (clan info present). |
+| `21` | string | string; clan name when `20 != 0`. |
+| `nRP` | int | int; optional (1.9 client reads it; defaults to 0 if absent). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Packed emitter for `MSG_ID_WAITING_ROOM_INFO_REQ`.
+
+`09`: the emitter writes `1` in a special member case (it compares the character name with the room's special member name), otherwise the stored `nReady` flag.
+
+`nRP`: the leaked 1.6 server does not send it → 0.
+
+LobbySvr returns waiting-room state rows in `MSG_ID_WAITING_ROOM_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_WAITING_ROOM_INFO_REQ](/en/server-research/protocol/game-rooms#msg_id_waiting_room_info_req)
+
+### MSG_ID_WAITING_ROOM_CHAR_ACK
+
+**Numeric value:** `0x470e`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the waiting-room screen, reads `chCharName` for a player join/leave/selection event.
+
+**UI event / message**
+
+- `%1!s!離開等待室` ("%1!s! left the waiting room.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name for the waiting-room join/leave event (`%1!s!離開等待室`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server sends `MSG_ID_WAITING_ROOM_CHAR_ACK` during logout/session cleanup.
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_TEAM_CHANGE_REQ
+
+**Numeric value:** `0x470f`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests a team change. Called from the waiting-room screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nTeam` | int | int `{1, 2}`; target team side (client computes `1` or `2` from the two waiting-room team lists). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr changes the team, replies with `MSG_ID_TEAM_CHANGE_ACK` and sends `MSG_ID_TEAM_CHANGE_NOTIFY_ACK`.
+
+Failure `nReason 0x27` when the target team is balanced; the reply also emits the full waiting-room snapshot plus `MSG_ID_TEAM_CHANGE_NOTIFY_ACK`.
+
+**See also**
+
+- [MSG_ID_TEAM_CHANGE_ACK](/en/server-research/protocol/game-rooms#msg_id_team_change_ack)
+
+### MSG_ID_TEAM_CHANGE_ACK
+
+**Numeric value:** `0x4710`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of a team-change request (`MSG_ID_TEAM_CHANGE_REQ` sends `nTeam`). On the waiting-room screen, shows the result.
+
+**UI event / message**
+
+- `隊伍達到平衡度時，無法變更隊伍` ("Cannot change teams when team balance has been reached.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x27` = team balance reached (`隊伍達到平衡度時，無法變更隊伍`); other values = generic. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr changes the team, replies with `MSG_ID_TEAM_CHANGE_ACK` and sends `MSG_ID_TEAM_CHANGE_NOTIFY_ACK`.
+
+**See also**
+
+- [MSG_ID_TEAM_CHANGE_REQ](/en/server-research/protocol/game-rooms#msg_id_team_change_req)
+
+### MSG_ID_TEAM_CHANGE_NOTIFY_ACK
+
+**Numeric value:** `0x4711`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the waiting-room screen, updates the waiting room after a team change/start. Carries the same packed waiting-room player-row fields as `MSG_ID_WAITING_ROOM_INFO_ACK`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nRP` | int | int; optional (client reads it; defaults to 0 if absent). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Same packed waiting-room player-row schema as `MSG_ID_WAITING_ROOM_INFO_ACK` — keys `00`, `01`, `02`, `03`, `04`, `05`, `06`, `07`, `08`, `09`, `10`, `11`, `12`, `20`, `21` with the `MSG_ID_WAITING_ROOM_INFO_ACK` meanings.
+
+`nRP`: the leaked 1.6 server does not send it → 0.
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_READY_STATE_REQ
+
+**Numeric value:** `0x4712`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Sets the player's ready state. Called from waiting-room handlers.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nReady` | flag | flag `{0, 1}`; ready state. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr sets ready state and replies with `MSG_ID_READY_STATE_ACK` (plus `MSG_ID_WAITING_ROOM_SLOT_ACK` and `MSG_ID_GAME_SERVER_ADDR_ACK`).
+
+**See also**
+
+- [MSG_ID_READY_STATE_ACK](/en/server-research/protocol/game-rooms#msg_id_ready_state_ack)
+
+### MSG_ID_READY_STATE_ACK
+
+**Numeric value:** `0x4713`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of changing ready state (`MSG_ID_READY_STATE_REQ` sends `nReady`). Shown on the waiting-room screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; failure reason. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr sets ready state and replies with `MSG_ID_READY_STATE_ACK` (plus `MSG_ID_WAITING_ROOM_SLOT_ACK` and `MSG_ID_GAME_SERVER_ADDR_ACK`).
+
+**See also**
+
+- [MSG_ID_READY_STATE_REQ](/en/server-research/protocol/game-rooms#msg_id_ready_state_req)
+
+### MSG_ID_WAITING_ROOM_SLOT_ACK
+
+**Numeric value:** `0x4714`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the waiting-room screen, updates a player/room slot.
+
+**Fields**
+
+packed player-slot update
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `00` | string | string; character name. |
+| `09` | int | int; ready state (`0`/`1`). |
+| `10` | int | int; game-enter/confirm flag (`0`/`1`). |
+| `11` | int | int; additional server field (same source as field `11` in `MSG_ID_WAITING_ROOM_INFO_ACK`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Emitted by the leaked 1.6 server alongside the `MSG_ID_READY_STATE_REQ` and `MSG_ID_GAME_ENTER_REQ` handlers.
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_START_GAME_REQ
+
+**Numeric value:** `0x4715`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Asks the server to start the game. Called by the waiting-room Start Game action.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr starts the game, replies with `MSG_ID_START_GAME_ACK` and may request a new game server from LaunchSvr (`MSG_ID_LAUNCH_GAME_SVR_REQ`).
+
+**See also**
+
+- [MSG_ID_START_GAME_ACK](/en/server-research/protocol/game-rooms#msg_id_start_game_ack)
+
+### MSG_ID_START_GAME_ACK
+
+**Numeric value:** `0x4716`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of starting the game. Shown on the waiting-room screen.
+
+**UI event / message**
+
+- `隊伍平衡度不足，無法開始遊戲` ("Team balance insufficient; cannot start game.")
+
+- Loading text `遊戲讀取中...` ("Loading game...")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; failure code; client messages: `隊伍平衡度不足，無法開始遊戲` and loading text `遊戲讀取中...`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr starts the game, replies with `MSG_ID_START_GAME_ACK` and may request a new game server from LaunchSvr (`MSG_ID_LAUNCH_GAME_SVR_REQ`).
+
+**See also**
+
+- [MSG_ID_START_GAME_REQ](/en/server-research/protocol/game-rooms#msg_id_start_game_req)
+
+### MSG_ID_GAME_SERVER_ADDR_ACK
+
+**Numeric value:** `0x4717`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the waiting-room screen, provides the game server IP and port the client should connect to.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chGameIP` | string | string; game-server IP/host. |
+| `nPort` | int | int `1`..`65535`; game-server TCP port. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server sends `MSG_ID_GAME_SERVER_ADDR_ACK` with the game-server `chGameIP`/`nPort` after ready-state handling.
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_GAME_ROOM_INFO_REQ
+
+**Numeric value:** `0x4718`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the current game-room info (two identical empty request variants).
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns game-room info fields in `MSG_ID_GAME_ROOM_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_INFO_ACK](/en/server-research/protocol/game-rooms#msg_id_game_room_info_ack)
+
+### MSG_ID_GAME_ROOM_INFO_ACK
+
+**Numeric value:** `0x4719`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Updates the displayed room information on the room-create, waiting-room, or clan room-create screen.
+
+**UI event / message**
+
+- `進入[%1!s!]等候室。` ("Entered [%1!s!] waiting room.")
+
+**Fields**
+
+(packed room-info row)
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `00` | int | int; room id/number. |
+| `01` | string | string; room name. |
+| `02` | int | int; unnamed server room field. |
+| `03` | string | string; secondary room string. |
+| `04` | int | int; `nType` (`0` open, `1` password-protected). |
+| `05` | int | int; `nMapID`. |
+| `06` | int | int; `nMaxPl` (`2`..`24`). |
+| `07` | int | int; `nRound` (`6`..`10`). |
+| `08` | int | int; `nMaxKill` (`10`..`100`, or `0`). |
+| `09` | flag | flag `{0,1}`; `nBlockGame`. |
+| `10` | flag | flag `{0,1}`; `nAutoBln`. |
+| `12` | int | int; `nMinLevel` (`-1` or `0`..`18`). |
+| `13` | int | int; `nMaxLevel` (`-1` or `0`..`18`). |
+| `14` | int | int; unnamed room field. |
+| `16` | flag | flag `{0,1}`; `nTeamChange`. |
+| `17` | flag | flag `{0,1}`; `nFriendyF`. |
+| `20` | flag | flag `{0,1}`; `nClanMD`. |
+| `21` | int | int; `nKind`. |
+| `23` | flag | flag `{0,1}`; `nClanGame`. |
+| `31` | string | string; clan-side room string. |
+| `32` | string | string; clan-side room string. |
+| `40` | int | int; presence gate for `41`. |
+| `41` | string | string; optional room string. |
+| `chPW` | string | string; room password (emitted when the room has one). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Packed emitter for `MSG_ID_GAME_ROOM_INFO_REQ`.
+
+LobbySvr returns game-room info fields in `MSG_ID_GAME_ROOM_INFO_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_INFO_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_info_req)
+
+### MSG_ID_WAITING_ROOM_KICK_REQ
+
+**Numeric value:** `0x471a`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Kicks a player from the waiting room. Called from the waiting-room screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name to kick from the waiting room. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr processes the waiting-room kick and sends `MSG_ID_WAITING_ROOM_KICK_ACK` (plus `MSG_ID_FORCE_LOGOUT_ACK` when the target is online).
+
+Failure codes: `0x17`, `0x18`, `0x19`.
+
+**See also**
+
+- [MSG_ID_WAITING_ROOM_KICK_ACK](/en/server-research/protocol/game-rooms#msg_id_waiting_room_kick_ack)
+
+### MSG_ID_WAITING_ROOM_KICK_ACK
+
+**Numeric value:** `0x471b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the waiting-room screen, shows the kick result.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; failure reason. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr processes the waiting-room kick and sends `MSG_ID_WAITING_ROOM_KICK_ACK` (plus `MSG_ID_FORCE_LOGOUT_ACK` when the target is online).
+
+**See also**
+
+- [MSG_ID_WAITING_ROOM_KICK_REQ](/en/server-research/protocol/game-rooms#msg_id_waiting_room_kick_req)
+
+### MSG_ID_FORCE_LOGOUT_ACK
+
+**Numeric value:** `0x471c`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Server-forced exit/logout handling.
+
+- On the waiting-room screen, performs the forced-leave flow.
+- On the shop screen, resets the shop state, shows the forced-kick message, and sends `MSG_ID_LOGOUT_REQ`.
+- On the lobby screen, performs the same forced-leave transition.
+
+**UI event / message**
+
+- `被遊戲室長強制驅逐` ("Forcibly kicked out by the room host.")
+
+**Fields**
+
+none parsed — the handler performs the forced-logout transition and shows `被遊戲室長強制驅逐` on the applicable screens.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server sends `MSG_ID_FORCE_LOGOUT_ACK` when a kicked waiting-room target is online.
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_GAME_ROOM_LIST_MAXPAGE_REQ
+
+**Numeric value:** `0x471d`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests room-list pagination metadata. Called from room-list screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nMapID` | int | int; map filter, `-1` = all maps, otherwise a map-table id. |
+| `nType` | int | int; room-type filter. |
+| `nMode` | int | int; list mode; the shipped client sends `0`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns room-list max page in `MSG_ID_GAME_ROOM_LIST_MAXPAGE_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_LIST_MAXPAGE_ACK](/en/server-research/protocol/game-rooms#msg_id_game_room_list_maxpage_ack)
+
+### MSG_ID_GAME_ROOM_LIST_MAXPAGE_ACK
+
+**Numeric value:** `0x471e`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of requesting game-room list metadata. On success (`nResult != 0`) reads `nMaxPage` and sets the room-list maximum page on the normal or clan room-list screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; must be non-zero to process. |
+| `nMaxPage` | int | int; maximum number of room-list pages (non-negative). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr returns room-list max page in `MSG_ID_GAME_ROOM_LIST_MAXPAGE_ACK`.
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_LIST_MAXPAGE_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_list_maxpage_req)
+
+### MSG_ID_GAME_ENTER_REQ
+
+**Numeric value:** `0x471f`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Confirms or cancels game entry. One variant sends `nEnter=1`; the other sends `nEnter=0`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nEnter` | flag | flag `{0, 1}`: `1` = confirm game entry, `0` = cancel. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles game enter and replies with `MSG_ID_GAME_ENTER_ACK` (plus `MSG_ID_WAITING_ROOM_SLOT_ACK`).
+
+**See also**
+
+- [MSG_ID_GAME_ENTER_ACK](/en/server-research/protocol/game-rooms#msg_id_game_enter_ack)
+
+### MSG_ID_GAME_ENTER_ACK
+
+**Numeric value:** `0x4720`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of the `nEnter` game-enter request (`MSG_ID_GAME_ENTER_REQ`). Shown on the waiting-room and shop screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; result status. |
+| `nReason` | int | int; failure reason. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles game enter and replies with `MSG_ID_GAME_ENTER_ACK` (plus `MSG_ID_WAITING_ROOM_SLOT_ACK`).
+
+**See also**
+
+- [MSG_ID_GAME_ENTER_REQ](/en/server-research/protocol/game-rooms#msg_id_game_enter_req)
+
+### MSG_ID_RANK_CHANGE_ACK
+
+**Numeric value:** `0x4721`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Displays a rank/promotion announcement. On the shop or waiting-room screen, reads `nRank` and `chCharName` and shows the waiting-room rank-entry message.
+
+**UI event / message**
+
+- `排名 %1!s!名的 %2!s!進入等待室` ("Rank %1!s! player %2!s! entered the waiting room.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nRank` | int | int (numeric rank/rank label value; the client inserts it into `排名 %1!s!名的 %2!s!進入等待室`). |
+| `chCharName` | string | string; character name. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server pushes `MSG_ID_RANK_CHANGE_ACK` during the room-join update flow (with `MSG_ID_WAITING_ROOM_INFO_ACK` / `MSG_ID_CHANNEL_PLAYER_LEAVE_ACK`).
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_ROOM_HOST_CHANGE_REQ
+
+**Numeric value:** `0x4722`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests a game-room host change (waiting-room start-button timeout). The waiting-room screen sends the request once when the start-button timeout state begins. Related prompts ask the player to press the Battle Start button (`請按戰鬥開始鍵`) and warn that the room host will change in 5 seconds (`5秒後遊戲室長將變更`).
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr has a handler for `MSG_ID_ROOM_HOST_CHANGE_REQ` that updates the sender's room/session state; no direct ACK in this build.
+
+**See also**
+
+- none documented in the 1.9 message dispatcher.
+
+### MSG_ID_CHEAT_REPORT_REQ
+
+**Numeric value:** `0x4723`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Reports a detected cheat/hack violation to the server (`nReason` + reported character/account name). Called by two client anti-cheat paths:
+
+- The periodic anti-cheat check scans the process list for known cheat programs, shows `使用外掛程式` ("using a cheat program"), then sends `nReason=6` with the current character/account name after 4 seconds; the same check also reports item anomalies.
+- The speed-hack detector shows `偵測到加速器` ("accelerator detected"), sends `nReason=1` with an empty account, then sends `MSG_ID_LOGOUT_REQ`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nReason` | int | int violation code `{1, 6}`: `1` = speed hack/accelerator (`偵測到加速器`), `6` = cheat program (`使用外掛程式`); any other int = server-defined violation code. |
+| `chAccount` | string | string; current character/account name (empty on the speed-hack path) — any UTF-16 string. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr reads `nReason`/`chAccount` and processes the cheat report against the session/account; no ACK in the 1.9 message table.
+
+**See also**
+
+- [MSG_ID_LOGOUT_REQ](/en/server-research/protocol/game-rooms#msg_id_logout_req) — sent immediately after the speed-hack report.
+- none documented in the 1.9 ACK dispatcher.
+
+### MSG_ID_GAME_ROOM_FIND_REQ
+
+**Numeric value:** `0x4725`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests a directly-enterable/open game room for `nMapID` (quick auto-join). Sent by the base lobby command handler with the command parameter as `nMapID`; skipped when a client flag is set.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nMapID` | int | int; map id on which to find a joinable room (map-table id; `-1` may be used for any). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_FIND_ACK](/en/server-research/protocol/game-rooms#msg_id_game_room_find_ack)
+
+### MSG_ID_GAME_ROOM_FIND_ACK
+
+**Numeric value:** `0x4726`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Answers the quick-join/find-room request. Reads `nResult` and `nRoomID`. On success (`nResult != 0`) the client sends `MSG_ID_GAME_ROOM_JOIN_REQ` for `nRoomID` with an empty password.
+
+**UI event / message**
+
+- `nReason == 0x4f` → `目前沒有可直接進入的遊戲室。` ("There is no game room you can enter directly.")
+
+- `nReason == 0x50` → `沒有開啟的遊戲室。` ("There are no open game rooms.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = no room found/failure, non-zero = room found. |
+| `nReason` | int | int; `0x4f` = `目前沒有可直接進入的遊戲室。`, `0x50` = `沒有開啟的遊戲室。`; other values = generic. |
+| `nRoomID` | int | int; id of the room to join on success (client then sends `MSG_ID_GAME_ROOM_JOIN_REQ` with an empty password). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_GAME_ROOM_FIND_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_find_req)
+- [MSG_ID_GAME_ROOM_JOIN_REQ](/en/server-research/protocol/game-rooms#msg_id_game_room_join_req)
+
+### MSG_ID_EXIT_GAME_REQ
+
+**Numeric value:** `0x4727`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Empty game-exit request sent from the lobby exit command handlers. The server's `MSG_ID_EXIT_GAME_ACK` reply confirms the exit.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_EXIT_GAME_ACK](/en/server-research/protocol/game-rooms#msg_id_exit_game_ack)
+
+### MSG_ID_EXIT_GAME_ACK
+
+**Numeric value:** `0x4728`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Confirms the exit request. Forwarded to the active screen handler on the nation-select, Cinor-select, Kronoc-select, character-create, and exit screens.
+
+- On the nation/character-create screens, `nResult != 0` stops the async connection and returns to the previous state via the screen manager.
+- On the exit screen, `nResult != 0` stops the connection, waits 3 seconds, then completes the exit transition.
+
+**UI event / message**
+
+- None (performs the exit/disconnect transition).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; `0` = failure/ignored, non-zero triggers the disconnect/exit transition on the nation-select, character-create and exit screens. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_EXIT_GAME_REQ](/en/server-research/protocol/game-rooms#msg_id_exit_game_req)

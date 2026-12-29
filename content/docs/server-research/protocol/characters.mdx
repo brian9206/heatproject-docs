@@ -1,0 +1,1907 @@
+---
+title: Characters & Social
+description: Character list, selection, creation, info, items, medals, ranking, friends and integrity-check messages.
+---
+
+<Callout type="warn" title="Version note">
+Message definitions come from the 1.9 client; server-side notes come from the leaked 1.6 server. `Supported version` lists the versions with evidence for each message; `Leaked 1.6 server behavior` is omitted for 1.9-only messages.
+</Callout>
+
+
+Character and social state messages handled by **LobbySvr**: character list/select/create/info, item and medal lists, ranking, friends, appearance/style lists, preload and storage items, and integrity checks.
+
+<Mermaid
+  chart={`
+sequenceDiagram
+  participant C as Client
+  participant L as LobbySvr
+  C->>L: MSG_ID_CHAR_LIST_REQ
+  L-->>C: MSG_ID_CHAR_LIST_ACK
+  C->>L: MSG_ID_SELECT_CHAR_REQ
+  L-->>C: MSG_ID_SELECT_CHAR_ACK
+  C->>L: MSG_ID_CHAR_INFO_REQ
+  L-->>C: MSG_ID_CHAR_INFO_ACK
+  C->>L: MSG_ID_ITEM_LIST_REQ
+  L-->>C: MSG_ID_ITEM_LIST_ACK
+  C->>L: MSG_ID_CREATE_CHAR_REQ
+  L-->>C: MSG_ID_CREATE_CHAR_ACK
+  C->>L: MSG_ID_FRIEND_LIST_COUNT_REQ
+  L-->>C: MSG_ID_FRIEND_LIST_COUNT_ACK
+  L-->>C: MSG_ID_FRIEND_INFO_ACK packed rows
+`}
+/>
+
+
+## Messages
+
+### MSG_ID_CHAR_LIST_REQ
+
+**Numeric value:** `0x4201`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the account's character list. Called after lobby login succeeds, after character creation, and from the character screens.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr queries the account's characters from `charmain` and replies with `MSG_ID_CHAR_LIST_ACK` carrying the `chCharName<N>` list.
+
+**See also**
+
+- [MSG_ID_CHAR_LIST_ACK](/en/server-research/protocol/characters#msg_id_char_list_ack)
+
+### MSG_ID_CHAR_LIST_ACK
+
+**Numeric value:** `0x4202`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Handles the character list response.
+
+- Failure (`nResult == 0`): logs failure and shows an error on the current screen.
+- Success: reads `nListNum` and, for each index, reads `chCharName<i>`. Copies the first returned name into the client character-state string and notifies the character-list screen.
+
+**UI event / message**
+
+- Failure (`nResult == 0`) shows an error on the character screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure (`0` on success). |
+| `nListNum` | int | int; number of characters. |
+| `chCharName%d` | string | string; character name at zero-based index `%d` (`0`..`nListNum-1`), 1–10 chars each. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nListNum`: the leaked 1.6 server caps the list at 10 entries.
+
+LobbySvr queries the account's characters from `charmain` and replies with `MSG_ID_CHAR_LIST_ACK` carrying the `chCharName<N>` list.
+
+**See also**
+
+- [MSG_ID_CHAR_LIST_REQ](/en/server-research/protocol/characters#msg_id_char_list_req)
+
+### MSG_ID_SELECT_CHAR_REQ
+
+**Numeric value:** `0x4203`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Selects a character by name for entry. Called automatically from the character-list ACK for the first returned name, and from the character-select flow.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; name of the character to select (1–10 chars; must belong to the account and exist in `charmain`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr validates `chCharName`, assigns `nBaseChID`/`chChannelName` and replies with `MSG_ID_SELECT_CHAR_ACK`; it also sends `MSG_ID_CHANNEL_PLAYER_LIST_ACK` and follow-up legacy notifications.
+
+**See also**
+
+- [MSG_ID_SELECT_CHAR_ACK](/en/server-research/protocol/characters#msg_id_select_char_ack)
+
+### MSG_ID_SELECT_CHAR_ACK
+
+**Numeric value:** `0x4204`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Handles character selection result.
+
+- Failure (`nResult == 0`): logs `Fail to select char`.
+- Success: stores `nBaseChID`, `chChannelName` and `strBpkey`, marks the character as selected, records the selection time, performs the screen transition and starts the connection flow.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `nBaseChID` | int | int; base character id assigned by the server (any int). |
+| `chChannelName` | string | string; channel the character will enter. |
+| `strBpkey` | string | string; BP/session key passed to the channel connection (any UTF-16 string). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr validates `chCharName`, assigns `nBaseChID`/`chChannelName` and replies with `MSG_ID_SELECT_CHAR_ACK`; it also sends `MSG_ID_CHANNEL_PLAYER_LIST_ACK` and follow-up legacy notifications.
+
+**See also**
+
+- [MSG_ID_SELECT_CHAR_REQ](/en/server-research/protocol/characters#msg_id_select_char_req)
+
+### MSG_ID_CREATE_CHAR_REQ
+
+**Numeric value:** `0x4205`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Creates a character with the chosen nation/appearance. Sent from the character-create screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; new character name, 1–10 characters (client rejects empty/too long). |
+| `nNationType` | int | int enum `{1, 2}`: `1` = Kronoc, `2` = Cinor. The create screen refuses `0` (`請選擇國家`). |
+| `nSexType` | int | int `{0, 1}` (two-state create-screen selector: male / female; mapping of 0/1 to gender not pinned by the protocol). |
+| `nHeadType` | int | int; head appearance option id selected on the create screen. |
+| `nBodyType` | int | int; body appearance option id selected on the create screen. |
+| `nHairType` | int | int; hair appearance option id selected on the create screen. |
+| `nFaceType` | int | int; face appearance option id selected on the create screen. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr creates the character row and replies with `MSG_ID_CREATE_CHAR_ACK`.
+
+`chCharName`: the leaked 1.6 server rejects duplicate names / invalid names with `nReason 0x0e` (client shows `該暱稱已被使用`).
+
+`nNationType`: the leaked 1.6 server tolerates other non-negative ints.
+
+The server reads these exact keys, inserts into `charmain` and answers with `MSG_ID_CREATE_CHAR_ACK`; any validation failure uses `nReason 0x0e`.
+
+**See also**
+
+- [MSG_ID_CREATE_CHAR_ACK](/en/server-research/protocol/characters#msg_id_create_char_ack)
+
+### MSG_ID_CREATE_CHAR_ACK
+
+**Numeric value:** `0x4206`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Handles character creation result.
+
+- Logs `Fail to create the char` or `Success to create the char`.
+- Failure with `nReason == 0x0e` shows the nickname-in-use message.
+- Success requests the character list.
+
+**UI event / message**
+
+- Failure with `nReason == 0x0e` → `該暱稱已被使用` ("That nickname is already in use.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code. `0x0e` triggers the nickname-in-use message. Every other non-zero value is a generic failure. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: the leaked 1.6 server uses `0x0e` for every create-character validation failure.
+
+LobbySvr creates the character row and replies with `MSG_ID_CREATE_CHAR_ACK`.
+
+**See also**
+
+- [MSG_ID_CREATE_CHAR_REQ](/en/server-research/protocol/characters#msg_id_create_char_req)
+
+### MSG_ID_CHAR_INFO_REQ
+
+**Numeric value:** `0x4207`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests full character information for `chCharName`. Called across the character-info, item, shop and skill screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name to load (1–10 chars). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr loads the character record and replies with `MSG_ID_CHAR_INFO_ACK` carrying appearance, exp, money, rank and skill fields.
+
+**See also**
+
+- [MSG_ID_CHAR_INFO_ACK](/en/server-research/protocol/characters#msg_id_char_info_ack)
+
+### MSG_ID_CHAR_INFO_ACK
+
+**Numeric value:** `0x4208`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Loads full character data into the client character state and refreshes the character UI. It also derives class/level state from `nExp` and `nRP`.
+
+- Failure logs `Fail to Recv Char info`.
+- Success sets the loaded flag, sets the storage flag from `nStorage`, then switches/refreshes the current screen based on its screen type.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `chCharName` | string | string; character name (1–10 chars). |
+| `nNationType` | int | int `{1,2}`: `1` = Kronoc, `2` = Cinor. |
+| `nSexType` | int | int `{0,1}` (two-state sex selector). |
+| `nHeadType` | int | int; head appearance option id. |
+| `nFaceType` | int | int; face appearance option id. |
+| `nHairType` | int | int; hair appearance option id. |
+| `nBodyType` | int | int; body appearance option id. |
+| `nRP` | int | int `0..4`: `0` = level from `nExp`; `1`..`4` = special class level (`14+nRP` = level 15..18); values &gt;4 are clamped to `1` by the client. |
+| `nExp` | int | int; experience points (non-negative). |
+| `nKillNum` | int | int; kill total (non-negative). |
+| `nDeadNum` | int | int; death total (non-negative). |
+| `nMoney` | int64 | int64; money balance. |
+| `nRank` | int | int; rank position. |
+| `nTotalRankNum` | int | int; total ranked count. |
+| `nRemSkillSel` | int | int; remaining skill selections (non-negative). |
+| `nRemSkillpt` | int | int; remaining skill points (non-negative). |
+| `nClasstTnkl` | int | int; class/type identifier (optional; defaults to 0 if absent). |
+| `nClassLvTnkl` | int | int; class level (optional; defaults to 0 if absent). |
+| `nStorage` | flag | flag `{0,1}`; `1` unlocks the storage flag (optional; defaults to 0 if absent). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nRP`: the leaked 1.6 server emits this key as `nHP` instead — see the drift note in the overview.
+
+`nClasstTnkl`: omitted → 0.
+
+`nClassLvTnkl`: omitted → 0.
+
+`nStorage`: omitted → 0.
+
+The leaked 1.6 server emits `nResult nReason chCharName... nBodyType nHP nExp... nRemSkillpt` (no `nRP`, `nClasstTnkl`, `nClassLvTnkl`, `nStorage`). A 1.9-compatible server must emit `nRP`.
+
+**See also**
+
+- [MSG_ID_CHAR_INFO_REQ](/en/server-research/protocol/characters#msg_id_char_info_req)
+
+### MSG_ID_ITEM_LIST_REQ
+
+**Numeric value:** `0x4209`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the character's equipped/owned item list. Called from the character load sequence and from multiple item screens.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr loads the character's inventory and replies with `MSG_ID_ITEM_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_ITEM_LIST_ACK](/en/server-research/protocol/characters#msg_id_item_list_ack)
+
+### MSG_ID_ITEM_LIST_ACK
+
+**Numeric value:** `0x420a`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Receives equipped/owned item data into the item manager and refreshes the item UI. On success it clears the item list and loops `nListNum` entries, storing each `nID%d` into a character equip slot. `nCI%d` is the item's weapon option/attachment (選項) state — **not** multi-inventory (multi-inventory is `nPWp`/`nSWp`/`nTWp` in `MSG_ID_MULTI_INVEN_ACK` and `nSet`/`nOrder` in `MSG_ID_INVEN_SET_ORDER_REQ`).
+
+`nCI%d` maps to two item-entry flags in the client:
+- `0` → no option state;
+- `1` → option state enabled;
+- `2` → option attached/locked.
+
+When attached/locked (value `2`), the client refuses to move, store, trade or sell the item or change its scope style, showing the "已裝置選項…請解除裝置" messages.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `nListNum` | int | int; number of item entries. |
+| `nID%d` | int | int; item id for entry `%d` (item id space of `itembase`; `-1` = empty). |
+| `nCI%d` | int | int `{0,1,2}`: weapon option/attachment state (not multi-inventory). `0` = no option state; `1` = option state enabled; `2` = option attached/locked (client enforces the installed-option lock). Defaults to `0` if the token is absent. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nCI%d`: the leaked 1.6 server omits `nCI`.
+
+The leaked 1.6 server emits `nItemID%d` (not `nID%d`); a 1.9-compatible server must use the 1.9 key.
+
+LobbySvr loads the character's inventory and replies with `MSG_ID_ITEM_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_ITEM_LIST_REQ](/en/server-research/protocol/characters#msg_id_item_list_req)
+
+### MSG_ID_RANK_LIST_REQ
+
+**Numeric value:** `0x420b`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests a page of the ranking list. Called from the ranking screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nType` | int | int; ranking list category (data-driven ranking table selector; client passes the ranking tab's type; any int). |
+| `nPage` | int | int; 0-based page number. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr queries ranking rows and replies with `MSG_ID_RANK_LIST_ACK` rows (name, rank, exp, kills, deaths, nation).
+
+**See also**
+
+- [MSG_ID_RANK_LIST_ACK](/en/server-research/protocol/characters#msg_id_rank_list_ack)
+
+### MSG_ID_RANK_LIST_ACK
+
+**Numeric value:** `0x420c`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+If the current screen is the ranking screen, adds one ranking row; otherwise ignored.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; ranked character name. |
+| `nNationType` | int | int `{1,2}`: `1` = Kronoc, `2` = Cinor. |
+| `nRank` | int | int; row's rank/position (non-negative). |
+| `nExp` | int | int; experience. |
+| `nKillNum` | int | int; kills. |
+| `nDeadNum` | int | int; deaths. |
+| `nRP` | int | int; rank points (any int). |
+
+- The dispatcher only processes the row when the active screen is the ranking screen; otherwise ignored.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr queries ranking rows and replies with `MSG_ID_RANK_LIST_ACK` rows (name, rank, exp, kills, deaths, nation).
+
+**See also**
+
+- [MSG_ID_RANK_LIST_REQ](/en/server-research/protocol/characters#msg_id_rank_list_req)
+
+### MSG_ID_ITEM_MOVE_REQ
+
+**Numeric value:** `0x420d`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Moves an item between two inventory slots. Called from inventory/shop/trade screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nFromItemIvenID` | int | int; source inventory slot/item id (0-based inventory slot, `0..21`). |
+| `nToItemIvenID` | int | int; destination inventory slot/item id (`0..21`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr validates and moves inventory slots, replying with `MSG_ID_ITEM_MOVE_ACK`; it returns `nMinExp` when the level gate fails.
+
+The leaked 1.6 server validates that both slots exist; `nReason 0x10` = slot missing, `nReason 0x24` = level/exp gate with `nMinExp` returned (client shows `從%1!s!開始即可著裝`).
+
+**See also**
+
+- [MSG_ID_ITEM_MOVE_ACK](/en/server-research/protocol/characters#msg_id_item_move_ack)
+
+### MSG_ID_ITEM_MOVE_ACK
+
+**Numeric value:** `0x420e`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of moving an item (inventory/storage).
+
+- On success (`nResult != 0`) or other failures: refreshes the current item screen (inventory, trade or shop/storage screen).
+- On failure with `nReason == 0x24`: reads `nMinExp`, computes the required rank, and shows the rank/requirement message.
+
+**UI event / message**
+
+- Failure with `nReason == 0x24` → rank lookup formatted into `從%1!s!開始即可著裝` ("Can equip starting from %1!s! rank.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x24` = level/min-exp gate (client maps `nMinExp` to a rank label and shows `從%1!s!開始即可著裝`); `0x10` = source/destination slot missing; other non-zero = generic failure. |
+| `nMinExp` | int | int; required experience threshold when `nReason == 0x24` (client derives the rank label from it). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr validates and moves inventory slots, replying with `MSG_ID_ITEM_MOVE_ACK`; it returns `nMinExp` when the level gate fails.
+
+**See also**
+
+- [MSG_ID_ITEM_MOVE_REQ](/en/server-research/protocol/characters#msg_id_item_move_req)
+
+### MSG_ID_MEDAL_LIST_REQ
+
+**Numeric value:** `0x420f`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the character's medal list. Called from the character-load sequence and the skill/character screens.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr loads the medal list and replies with `MSG_ID_MEDAL_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_MEDAL_LIST_ACK](/en/server-research/protocol/characters#msg_id_medal_list_ack)
+
+### MSG_ID_MEDAL_LIST_ACK
+
+**Numeric value:** `0x4210`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Clears/rebuilds the character's medal list.
+
+- Reads `nResult`, `nReason`; on failure logs `[ ERROR ] Medal list ack fail.`
+- On success loops `nListNum`, reads `nMedalID%d` and stores each medal ID in the character medal list; refreshes the character-info screen if active.
+- Resets the pending-medal flag and refreshes the screen if it was set.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `nListNum` | int | int; number of medals (0..10 — the DB table `charmedal` has 10 slots). |
+| `nMedalID%d` | int | int; medal id at index `%d` (`medalbase.nMedalID`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr loads the medal list and replies with `MSG_ID_MEDAL_LIST_ACK`.
+
+**See also**
+
+- [MSG_ID_MEDAL_LIST_REQ](/en/server-research/protocol/characters#msg_id_medal_list_req)
+
+### MSG_ID_MY_RANK_INFO_REQ
+
+**Numeric value:** `0x4211`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the player's own ranking/statistics data. Called from the ranking screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nType` | int | int; ranking category (same selector as `MSG_ID_RANK_LIST_REQ` `nType`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr replies with `MSG_ID_MY_RANK_INFO_ACK` carrying the player's ranking stats.
+
+**See also**
+
+- [MSG_ID_MY_RANK_INFO_ACK](/en/server-research/protocol/characters#msg_id_my_rank_info_ack)
+
+### MSG_ID_MY_RANK_INFO_ACK
+
+**Numeric value:** `0x4212`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+If `nResult != 0` and the current screen is the ranking screen, updates the player's own ranking/statistics fields.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; must be non-zero to be processed. |
+| `nRank` | int | int; player's rank position. |
+| `nExp` | int | int; experience. |
+| `nKillNum` | int | int; kills. |
+| `nDeadNum` | int | int; deaths. |
+| `nRP` | int | int; rank points. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr replies with `MSG_ID_MY_RANK_INFO_ACK` carrying the player's ranking stats.
+
+**See also**
+
+- [MSG_ID_MY_RANK_INFO_REQ](/en/server-research/protocol/characters#msg_id_my_rank_info_req)
+
+### MSG_ID_FRIEND_LIST_COUNT_REQ
+
+**Numeric value:** `0x4213`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the total friend-list count. Called by the friend-related UI.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr counts `charfriend` rows and replies with `MSG_ID_FRIEND_LIST_COUNT_ACK`; in this version it also emits `MSG_ID_FRIEND_INFO_ACK` friend rows.
+
+**See also**
+
+- [MSG_ID_FRIEND_LIST_COUNT_ACK](/en/server-research/protocol/characters#msg_id_friend_list_count_ack)
+
+### MSG_ID_FRIEND_LIST_COUNT_ACK
+
+**Numeric value:** `0x4214`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+If the current screen is the friends list and active, reads the friend-list response header and resets paging/count (7 entries per page).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int. |
+| `nListNum` | int | int; total number of friends. The client computes `maxPage = ceil(nListNum/7)` and resets the current page to 0. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+`nReason`: 0 from the leaked 1.6 server (not read by the client's paging parser).
+
+`nListNum`: the leaked 1.6 server only answers success when `0 < nListNum < 21`.
+
+LobbySvr counts `charfriend` rows and replies with `MSG_ID_FRIEND_LIST_COUNT_ACK`; in this version it also emits `MSG_ID_FRIEND_INFO_ACK` friend rows.
+
+**See also**
+
+- [MSG_ID_FRIEND_LIST_COUNT_REQ](/en/server-research/protocol/characters#msg_id_friend_list_count_req)
+
+### MSG_ID_FRIEND_INFO_REQ
+
+**Numeric value:** `0x4215`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests one page of the friend list. Called by the page-up/page-down handlers and by the count ACK handler.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nPage` | int | int; 0-based page number (7 entries per page). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+The leaked 1.6 server's LobbySvr handler is an empty no-op; friend rows are sent from the `MSG_ID_FRIEND_LIST_COUNT_REQ` handler instead.
+
+**See also**
+
+- [MSG_ID_FRIEND_INFO_ACK](/en/server-research/protocol/characters#msg_id_friend_info_ack)
+
+### MSG_ID_FRIEND_INFO_ACK
+
+**Numeric value:** `0x4216`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Parses one friend entry and updates the friends-list data; if the friends screen is active, refreshes it. The entry has a "full" path (`30 == 1`) and a reduced path (any other `30 >= 0`).
+
+**Fields**
+
+(packed friend row)
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `01` | int | int; entry-present gate / result; must be non-zero to process the row. |
+| `02` | int | int; reason (`0`). |
+| `03` | string | string; friend character name. |
+| `30` | int | int `{0,1,2}`; row state/mode: `1` = full detailed update path, `0` = light update (target resolves to a lobby), `2` = light update (target not in the queried lobby/offline). |
+| `09` | int | int; `nNationType` (`1` = Kronoc, `2` = Cinor). |
+| `07` | int | int; friend's `nRank`. |
+| `08` | int64 | int (int64 token); friend's `nExp`. |
+| `nRP` | int | int; friend's RP value; optional (defaults to 0 if absent). |
+| `06` | int | int; signed selector: `-1` = no lobby found, else lobby/server id; when `< 0` the client uses `05`, otherwise `04`. |
+| `04` | string | string; current server/room name when `06 >= 0` (default `none`). |
+| `05` | string | string; alternate string used when `06 < 0` (e.g. clan name; emitted only when found). |
+| `10` | string | string; last-online timestamp formatted `%y:%m:%d:%H:%M`. |
+| `20` | flag | flag `{0,1}`; whether `21` follows (clan info present). |
+| `21` | string | string; clan name when `20 != 0`. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+Emitted by the leaked 1.6 server's handler together with the `MSG_ID_FRIEND_LIST_COUNT_ACK` reply.
+
+`01`: the leaked 1.6 server sends `1`.
+
+`nRP`: the leaked 1.6 server does not send it → 0.
+
+The leaked 1.6 server's LobbySvr handler is an empty no-op; friend rows are sent from the `MSG_ID_FRIEND_LIST_COUNT_REQ` handler instead.
+
+**See also**
+
+- [MSG_ID_FRIEND_INFO_REQ](/en/server-research/protocol/characters#msg_id_friend_info_req)
+
+### MSG_ID_FRIEND_UPDATE_REQ
+
+**Numeric value:** `0x4217`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Friend update/answer request carrying the target name and a `nCancel` flag. Sent from the base lobby screen command handler (`nCancel` = 0 or 1).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; friend character name (1–10 chars). |
+| `nCancel` | flag | flag `{0, 1}`: `0` = send/accept request, `1` = cancel. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr relays the friend update to the target as `MSG_ID_FRIEND_REPLY_ACK` and replies with `MSG_ID_FRIEND_UPDATE_ACK`.
+
+**See also**
+
+- [MSG_ID_FRIEND_UPDATE_ACK](/en/server-research/protocol/characters#msg_id_friend_update_ack)
+
+### MSG_ID_FRIEND_UPDATE_ACK
+
+**Numeric value:** `0x4218`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Delegates parsing to the active friends screen handler when the active screen is a friends screen. Field parsing is screen-specific.
+
+**UI event / message**
+
+- None in the dispatcher; the active friends screen shows its own UI.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| Raw parser | — | No fields parsed in the dispatcher — parsing is handled by the friends screen. Screen-specific; the related request `MSG_ID_FRIEND_UPDATE_REQ` carries `chCharName` (string) and `nCancel` (flag). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr relays the friend update to the target as `MSG_ID_FRIEND_REPLY_ACK` and replies with `MSG_ID_FRIEND_UPDATE_ACK`.
+
+**See also**
+
+- [MSG_ID_FRIEND_UPDATE_REQ](/en/server-research/protocol/characters#msg_id_friend_update_req)
+
+### MSG_ID_FRIEND_DELETE_REQ
+
+**Numeric value:** `0x4219`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Deletes a friend by name. Called from the friends-screen code.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; friend name to remove (1–10 chars). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr deletes the friend row and replies with `MSG_ID_FRIEND_DELETE_ACK`.
+
+**See also**
+
+- [MSG_ID_FRIEND_DELETE_ACK](/en/server-research/protocol/characters#msg_id_friend_delete_ack)
+
+### MSG_ID_FRIEND_DELETE_ACK
+
+**Numeric value:** `0x421a`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Handles removal of a friend.
+
+- On the friends screen: processes `nResult`, `nReason`, `chCharName`, removes the friend from the list, and if the removed name matches a pending target displays the corresponding localized message.
+- Otherwise: reads `chCharName` and removes that friend from the friend manager and recomputes the count.
+
+**UI event / message**
+
+- Pending-delete match → formatted `您將 %1!s!從好友目錄中刪除` ("You removed %1!s! from your friend list.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code. |
+| `chCharName` | string | string; removed friend name. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr deletes the friend row and replies with `MSG_ID_FRIEND_DELETE_ACK`.
+
+**See also**
+
+- [MSG_ID_FRIEND_DELETE_REQ](/en/server-research/protocol/characters#msg_id_friend_delete_req)
+
+### MSG_ID_FRIEND_REPLY_ACK
+
+**Numeric value:** `0x421b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Displays/handles a reply to an add-friend request.
+
+- Ignores display on login/logout/nation-selection screens.
+- If `nCancel == 0`: builds a localized message using `chCharName`, stores the pending friend name, and dispatches a UI event.
+- If `nCancel != 0`: clears the pending name and dismisses the UI.
+
+**UI event / message**
+
+- Accept (`nCancel == 0`) → formatted `%1!s!申請登錄好友` ("%1!s! requested friend registration.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; name of the character who replied. |
+| `nCancel` | int | int; `0` = accept/show the friend request (`%1!s!申請登錄好友`), non-zero = cancel/dismiss. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the friend-answer and replies with `MSG_ID_FRIEND_ADD_END_ACK`.
+
+**See also**
+
+- [MSG_ID_FRIEND_ADD_END_REQ](/en/server-research/protocol/characters#msg_id_friend_add_end_req)
+
+### MSG_ID_FRIEND_ADD_END_REQ
+
+**Numeric value:** `0x421c`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Replies to an incoming friend-add request with accept/reject (`nResult`). Uses the pending friend name stored when `MSG_ID_FRIEND_REPLY_ACK` was received.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; requesting friend's character name. |
+| `nResult` | int | int `{0, 1}`: `0` = reject/decline, non-zero (`1`) = accept (same convention as `MSG_ID_FRIEND_ADD_END_ACK`). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the friend-answer and replies with `MSG_ID_FRIEND_ADD_END_ACK`.
+
+**See also**
+
+- [MSG_ID_FRIEND_ADD_END_ACK](/en/server-research/protocol/characters#msg_id_friend_add_end_ack)
+- also answers inbound [MSG_ID_FRIEND_REPLY_ACK](/en/server-research/protocol/characters#msg_id_friend_reply_ack)
+
+### MSG_ID_FRIEND_ADD_END_ACK
+
+**Numeric value:** `0x421d`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Finishes an add-friend operation.
+
+- Ignores on login/logout/nation-selection screens; on the friends list screen it refreshes the list.
+- Otherwise shows the declined or accepted message using `chCharName`, then clears the stored pending friend name.
+- If no pending name existed, dismisses the UI.
+
+**UI event / message**
+
+- `nResult == 0` → formatted `%1!s!拒絕登陸好友` ("%1!s! declined friend registration.")
+
+- `nResult != 0` → formatted `%1!s!接受登陸好友` ("%1!s! accepted friend registration.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = declined (`%1!s!拒絕登陸好友`), non-zero = accepted (`%1!s!接受登陸好友`). |
+| `chCharName` | string | string; friend/character name. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr applies the friend-answer and replies with `MSG_ID_FRIEND_ADD_END_ACK`.
+
+**See also**
+
+- [MSG_ID_FRIEND_ADD_END_REQ](/en/server-research/protocol/characters#msg_id_friend_add_end_req)
+
+### MSG_ID_FRIEND_REQUEST_NOTIFY_ACK
+
+**Numeric value:** `0x421e`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Builds a localized friend notification using `chCharName` and dispatches it to the UI.
+
+**UI event / message**
+
+- Formatted `%1!s!好友登錄` ("%1!s! friend registered.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name shown in the notification. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_FRIEND_REJECT_NOTIFY_ACK
+
+**Numeric value:** `0x421f`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Builds a localized friend notification using `chCharName` and dispatches it to the UI.
+
+**UI event / message**
+
+- Formatted `%1!s!好友離開` ("%1!s! friend left.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name shown in the notification. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_CHAR_NAME_ANSWER_REQ
+
+**Numeric value:** `0x4221`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Answers the post-login character-name prompt (keep the current name or change it next login). One variant sends `nResult=1` with the stored name; the other sends `nResult=0` with the current character name.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0, 1}`: `0` = keep current name, `1` = change name. |
+| `chCharName` | string | string; current or replacement character name (1–10 chars). |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the name-prompt answer and replies with a 1.6-only acknowledgement message not present in the 1.9 ACK table.
+
+**See also**
+
+- none documented in the 1.9 message dispatcher (no inbound handler is present for the 1.6 acknowledgement in the 1.9 client).
+
+### MSG_ID_NOOP_ACK
+
+**Numeric value:** `0x4224`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Recognized but ignored response; the handler queries the current screen and returns without any visible effect.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_CHAR_SELECT_CONFIRM_REQ
+
+**Numeric value:** `0x4225`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Final confirmation for deleting the selected character. Sent from the character-select screen with `nResult=1` and `nConfirmFinal=1`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; constant `1` in this client. |
+| `nConfirmFinal` | int | int; constant `1` in this client. |
+| `chCharName` | string | string; character name being deleted. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the character-confirm action and replies with `MSG_ID_CHAR_SELECT_CONFIRM_ACK`.
+
+**See also**
+
+- [MSG_ID_CHAR_SELECT_CONFIRM_ACK](/en/server-research/protocol/characters#msg_id_char_select_confirm_ack)
+
+### MSG_ID_CHAR_SELECT_CONFIRM_ACK
+
+**Numeric value:** `0x4226`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Shown on the character-select screen.
+
+- Failure logs the error code and shows `一天只能刪除一次角色` for reason `0x3d`, or `軍團團長無法刪除角色.(欲刪除角色, 必須先解除軍團.)` for reason `0x4d`.
+- Success opens the two confirmation/selection dialog texts (`當前角色的所有資訊已刪除` and `退出遊戲後重新連接即可建立角色`).
+
+**UI event / message**
+
+- `nReason == 0x3d` → `一天只能刪除一次角色` ("A character can only be deleted once per day.")
+
+- `nReason == 0x4d` → `軍團團長無法刪除角色.(欲刪除角色, 必須先解除軍團.)` ("A clan leader cannot delete a character; leave the clan first.")
+
+- Success dialog text → `當前角色的所有資訊已刪除` ("All information for the current character has been deleted.")
+
+- Success dialog text → `退出遊戲後重新連接即可建立角色` ("Exit the game and reconnect to create a character.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x3d` = `一天只能刪除一次角色` (one delete per day), `0x4d` = `軍團團長無法刪除角色...` (clan leader must leave clan first); any other non-zero = generic failure. |
+
+**Supported version**
+
+- 1.6
+- 1.9
+
+**Leaked 1.6 server behavior**
+
+LobbySvr handles the character-confirm action and replies with `MSG_ID_CHAR_SELECT_CONFIRM_ACK`.
+
+**See also**
+
+- [MSG_ID_CHAR_SELECT_CONFIRM_REQ](/en/server-research/protocol/characters#msg_id_char_select_confirm_req)
+
+### MSG_ID_UNUSED_4227_ACK
+
+**Numeric value:** `0x4227`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Unimplemented/no-op in the 1.9 client. The handler invokes an empty screen method that every screen inherits, so the message is discarded.
+
+**UI event / message**
+
+- None.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| — | — | None parsed; the handler is an empty stub that returns immediately. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_CHAR_EQUIP_ITEMS_REQ
+
+**Numeric value:** `0x4228`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the equipped item ids for the character-select list entry. Called while processing character-select each-info data.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name (1–10 chars). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_EQUIP_ITEMS_ACK](/en/server-research/protocol/characters#msg_id_char_equip_items_ack)
+
+### MSG_ID_CHAR_EQUIP_ITEMS_ACK
+
+**Numeric value:** `0x4229`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the character-select screen, when `nResult != 0`, stores six equipped item IDs for the currently selected character entry and advances to the next character.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; must be non-zero to process. |
+| `nItemID0`, `nItemID1`, `nItemID2`, `nItemID3`, `nItemID4`, `nItemID5` | int | int; six equipped item ids for the character entry (item id space; absent token reads as `0`). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_EQUIP_ITEMS_REQ](/en/server-research/protocol/characters#msg_id_char_equip_items_req)
+
+### MSG_ID_CHAR_EACH_INFO_REQ
+
+**Numeric value:** `0x422a`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests one character-select summary entry (appearance, exp, money, clan, RP) for a character. Called per character.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; character name (1–10 chars). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_EACH_INFO_ACK](/en/server-research/protocol/characters#msg_id_char_each_info_ack)
+
+### MSG_ID_CHAR_EACH_INFO_ACK
+
+**Numeric value:** `0x422b`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the character-select screen, when `nResult != 0`, fills one character-select entry record (name, appearance, exp, money, clan, RP).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; must be non-zero to process. |
+| `chClanName` | string | string; clan name. |
+| `nNationType` | int | int `{1,2}`: `1` = Kronoc, `2` = Cinor. |
+| `nSexType` | int | int `{0,1}`. |
+| `nHeadType` | int | int; head appearance index. |
+| `nFaceType` | int | int; face appearance index. |
+| `nHairType` | int | int; hair appearance index. |
+| `nBodyType` | int | int; body appearance index. |
+| `nExp` | int | int; experience. |
+| `nMoney` | int | int; money (this client parser reads it as 32-bit; send a decimal int). |
+| `nRP` | int | int; RP value. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_EACH_INFO_REQ](/en/server-research/protocol/characters#msg_id_char_each_info_req)
+
+### MSG_ID_CHAR_NAME_DUPL_REQ
+
+**Numeric value:** `0x422c`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Checks whether a character name is available. Called from the character-create screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chCharName` | string | string; candidate character name (1–10 chars). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_NAME_DUPL_ACK](/en/server-research/protocol/characters#msg_id_char_name_dupl_ack)
+
+### MSG_ID_CHAR_NAME_DUPL_ACK
+
+**Numeric value:** `0x422d`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+On the character-create screen, shows the "name already exists / available" result.
+
+**UI event / message**
+
+- Available → `可使用的角色名稱` ("Available character name.")
+
+- Duplicate → `該角色名稱已被使用` ("That character name is already in use.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure/duplicate (`該角色名稱已被使用`), non-zero = available (`可使用的角色名稱`). |
+| `nReason` | int | int; failure reason code. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_NAME_DUPL_REQ](/en/server-research/protocol/characters#msg_id_char_name_dupl_req)
+
+### MSG_ID_WEAPON_OPTION_REQ
+
+**Numeric value:** `0x4230`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Attaches or detaches a weapon option (attachment). Sent from the weapon-detail screen.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nWeaponSlot` | int | int; weapon slot index. |
+| `nInvenSlot` | int | int; inventory slot index. |
+| `nAttSlot` | int | int; attachment slot index (`0..3`). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_WEAPON_OPTION_ACK](/en/server-research/protocol/characters#msg_id_weapon_option_ack)
+
+### MSG_ID_WEAPON_OPTION_ACK
+
+**Numeric value:** `0x4231`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Weapon-detail option attach/detach response.
+
+- On the weapon-detail screen, updates the screen.
+- Failure reasons: `0x52` and `0x55` show the attach error; `0x53` logs `ERR_NOT_DETACH`.
+
+**UI event / message**
+
+- `nReason == 0x52` or `0x55` → `無法裝置該槍技。` ("Cannot equip that gun skill.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x52` / `0x55` → `無法裝置該槍技。`; `0x53` logs `ERR_NOT_DETACH`; other values ignored. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_WEAPON_OPTION_REQ](/en/server-research/protocol/characters#msg_id_weapon_option_req)
+
+### MSG_ID_CHAR_REWARD_REQ
+
+**Numeric value:** `0x4234`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests a character reward/exp/money refresh. Called from the round-end game event handler when the character's exp is 0.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int; status argument supplied by the round-end caller; any int (typically `0`/`1`). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_REWARD_ACK](/en/server-research/protocol/characters#msg_id_char_reward_ack)
+
+### MSG_ID_CHAR_REWARD_ACK
+
+**Numeric value:** `0x4235`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Updates the character's money and experience from a reward response. If `nResult != 0`, shows the promotion/rank message.
+
+**UI event / message**
+
+- `nResult != 0` → `所獲得的武器可在道具視窗中以雙擊方式裝置於各武器欄位，並在遊戲中使用。` ("The obtained weapon can be equipped in the inventory window by double-click and used in-game.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nMoney` | int64 | int64; updated money balance. |
+| `nExp` | int | int; updated experience. |
+| `nResult` | int | int; non-zero shows the promotion/rank message, `0` shows nothing. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_REWARD_REQ](/en/server-research/protocol/characters#msg_id_char_reward_req)
+
+### MSG_ID_CHAR_ITEM_STYLE_LIST_REQ
+
+**Numeric value:** `0x4237`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the per-slot item/attachment/style list for a character. Called from the item-list ACK handler after receiving `MSG_ID_ITEM_LIST_ACK`.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_ITEM_STYLE_LIST_ACK](/en/server-research/protocol/characters#msg_id_char_item_style_list_ack)
+
+### MSG_ID_CHAR_ITEM_STYLE_LIST_ACK
+
+**Numeric value:** `0x4238`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Parses the per-slot item/attachment/style list for a character and updates the item screens.
+
+- Reads `nListNum`; for each slot `i` reads `nSI<i>`, `nAtt<i>`, and (when the item category is in the 3000 range) `nDStyle<i>`.
+- `nAtt<i>` is parsed as four integer attachment values separated by the protocol delimiter.
+- On success, refreshes the active item screen; otherwise updates the cached level/paystep state (`nLevel` clamped to 0..18, `nPaystep` clamped to 0..15) and refreshes the model/appearance.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `nListNum` | int | int; number of item-slot entries. |
+| `nSI%d` | int | int; item id for slot `%d`; `-1` = empty slot. |
+| `nAtt%d` | string | string; attachment data for slot `%d` (four integer attachment values separated by the protocol delimiter). |
+| `nDStyle%d` | int | int; display style id for slot `%d` (read by the client for items in the 3000-range category). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_ITEM_STYLE_LIST_REQ](/en/server-research/protocol/characters#msg_id_char_item_style_list_req)
+
+### MSG_ID_CHAR_PRELOAD_ITEM_REQ
+
+**Numeric value:** `0x4239`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the character's special preload-item flags (item ids `3001`/`3002`); **not** the storage list (that is `MSG_ID_STORAGE_ITEM_LIST_REQ` / `MSG_ID_STORAGE_ITEM_LIST_ACK`). Called from cash-item handling and the character load flow.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_PRELOAD_ITEM_ACK](/en/server-research/protocol/characters#msg_id_char_preload_item_ack)
+
+### MSG_ID_CHAR_PRELOAD_ITEM_ACK
+
+**Numeric value:** `0x423a`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Loads the character's special preload-item flags.
+
+- Failure reads `nReason` and logs the error.
+- Success loops `nListNum`, reads `nItemID%d`, and sets the corresponding preload flag for item id `3001` or `3002`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `nListNum` | int | int; number of preload items. |
+| `nItemID%d` | int | int; preload item id at index `%d` (`3001`/`3002` are special). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_CHAR_PRELOAD_ITEM_REQ](/en/server-research/protocol/characters#msg_id_char_preload_item_req)
+
+### MSG_ID_STORAGE_ITEM_LIST_REQ
+
+**Numeric value:** `0x423b`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the character's **storage/warehouse (倉庫) item list** (the response is a comma-separated `nItemList`). The client stores the result in its storage vector and references storage slots as `1000 + storageIndex` (for example, the `MSG_ID_STORAGE_ITEM_MOVE_REQ` builder resolves `slot - 1000`). Called from inventory, shop and trade screen refreshes.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_STORAGE_ITEM_LIST_ACK](/en/server-research/protocol/characters#msg_id_storage_item_list_ack)
+
+### MSG_ID_STORAGE_ITEM_LIST_ACK
+
+**Numeric value:** `0x423c`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Parses a comma-separated list of item IDs (`nItemList`) and populates the character's **storage/warehouse (倉庫)** item vector, resized to `nListNum`. Then refreshes the active item screen (inventory, shop, trade or weapon detail).
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nListNum` | int | int; number of storage item ids in `nItemList`. |
+| `nItemList` | string | string; comma-separated item id list (e.g. `1,2,15`). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_STORAGE_ITEM_LIST_REQ](/en/server-research/protocol/characters#msg_id_storage_item_list_req)
+
+### MSG_ID_STORAGE_ITEM_MOVE_REQ
+
+**Numeric value:** `0x423d`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Moves an item between inventory and storage (`nFromInvenID` to `nToInvenID`). Called from inventory/storage screens.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nFromInvenID` | int | int; source slot id (`0..21` = inventory; `1000 + storageIndex` = storage slot). |
+| `nToInvenID` | int | int; destination slot id (`0..21` = inventory; `1000 + storageIndex` = storage slot). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_STORAGE_ITEM_MOVE_ACK](/en/server-research/protocol/characters#msg_id_storage_item_move_ack)
+
+### MSG_ID_STORAGE_ITEM_MOVE_ACK
+
+**Numeric value:** `0x423e`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of moving an item into/out of storage.
+
+- Success logs `Storage Item Move OK!!!`.
+- Failure maps `nReason` to the storage-move messages below.
+- Refreshes the active item/storage screen.
+
+**UI event / message**
+
+- `nReason == 0x47` → `同樣的裝備無法重複武裝` ("The same equipment cannot be equipped twice.")
+
+- `nReason == 0x6b` or `0x6c` → `已裝置選項的道具請先拿掉選項後保管在倉庫內。` ("Detach the option from the item before storing it in the warehouse.")
+
+- `nReason == 0x6d` → `在倉庫內無法保管基本服裝。` ("Basic clothing cannot be stored in the warehouse.")
+
+- `nReason == 0x6e` → `已裝置的武器可透過道具欄位放置於倉庫內。` ("Equipped weapons can be placed in the warehouse via the inventory slot.")
+
+- `nReason == 0x6f` → `請把倉庫中的道具放入道具欄位後使用。` ("Move the warehouse item into an inventory slot before use.")
+
+- `nReason == 0x70` → `無法移至倉庫的道具` ("Item cannot be moved to the warehouse.")
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; `0x47`, `0x6b`/`0x6c`, `0x6d`, `0x6e`, `0x6f`, `0x70` map to the messages above; other values = generic failure. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_STORAGE_ITEM_MOVE_REQ](/en/server-research/protocol/characters#msg_id_storage_item_move_req)
+
+### MSG_ID_CHARGE_MONEY_ACK
+
+**Numeric value:** `0x4240`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of charging/buying currency.
+
+- Success reads `nMoney` (64-bit) into a local amount.
+- Failure logs `[Error]...ChargeMoneyAck...fail`.
+- If a charge is pending, clears the pending flag, records the timestamp, resets the screen command state, and on the shop screen shows the currency-charged message with the charged amount.
+
+**UI event / message**
+
+- Formatted `%1!s!` charged amount; **the shipped localized resources have no non-empty string for this message**, so it renders empty in this version.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; error code on failure. |
+| `nMoney` | int64 | int64; charged amount. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- no matched outbound request in this version (server-initiated message).
+
+### MSG_ID_KICK_CHAR_REQ
+
+**Numeric value:** `0x4241`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Kicks a player by name. Sent from the chat command handler for `/kickout <name>` when the client is in in-game chat mode.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `chKickCharName` | string | string; character name to kick (1–10 chars). |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_KICK_CHAR_ACK](/en/server-research/protocol/characters#msg_id_kick_char_ack)
+
+### MSG_ID_KICK_CHAR_ACK
+
+**Numeric value:** `0x4242`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Result of a kick-character request.
+
+- If `nResult == 0` and `nReason != 0`: shows the user-not-connected message.
+- If `nResult != 0`: shows the user-kicked message.
+
+**UI event / message**
+
+- `nResult == 0 && nReason != 0` → `The User not Connected`.
+
+- `nResult != 0` → `The user is kicked out`.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; on failure a non-zero `nReason` shows `The User not Connected`; success (`nResult != 0`) shows `The user is kicked out`. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_KICK_CHAR_REQ](/en/server-research/protocol/characters#msg_id_kick_char_req)
+
+### MSG_ID_USER_ITEM_CHECK_REQ
+
+**Numeric value:** `0x4243`
+
+**Direction:** Client → LobbySvr
+
+**Description**
+
+Requests the user item-check list after leaving the lobby and entering the world (client `OnEnterWorld` handler). The reply (`MSG_ID_USER_ITEM_CHECK_ACK`) supplies the expected item list used by the client's inventory-integrity check.
+
+**Fields**
+
+No fields.
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_USER_ITEM_CHECK_ACK](/en/server-research/protocol/characters#msg_id_user_item_check_ack)
+
+### MSG_ID_USER_ITEM_CHECK_ACK
+
+**Numeric value:** `0x4244`
+
+**Direction:** LobbySvr → Client
+
+**Description**
+
+Response to the user item-check request.
+
+- If `nResult != 0`, rebuilds the expected item/equipment list in the client.
+- If `nResult == 0`, reads `nReason` and does nothing.
+
+The resulting list is compared against the client's live item list during the inventory-integrity check.
+
+**Fields**
+
+| Field | Type | Possible values / description |
+| --- | --- | --- |
+| `nResult` | int | int `{0,1}`: `0` = failure, non-zero = success. |
+| `nReason` | int | int; failure code, ignored by this handler. |
+| `KN` | int | int; item id for the melee/knife slot (appended when not `-1`). |
+| `PW%d` | int | int; primary-weapon item id at index `%d`, `%d` = `0`–`5` (appended when not `-1`). |
+| `SW%d` | int | int; secondary-weapon item id at index `%d`, `%d` = `0`–`2` (appended when not `-1`). |
+| `TW%d` | int | int; throwing-weapon item id at index `%d`, `%d` = `0`–`1` (appended when not `-1`). |
+| `CL` | int | int; appended to the expected item list as `CL − 1000`. |
+
+**Supported version**
+
+- 1.9
+
+**See also**
+
+- [MSG_ID_USER_ITEM_CHECK_REQ](/en/server-research/protocol/characters#msg_id_user_item_check_req)
