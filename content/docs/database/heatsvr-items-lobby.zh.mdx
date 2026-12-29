@@ -1,315 +1,235 @@
 ---
 title: "heatsvr — 商店、大廳與其他"
-description: "`heatsvr` 的 ItemBase（全部 68 種物品）、掉落規則、TodayMsg、`heatsvr` 的 AuthLog、gmacc 與舊計費表，以及缺失的 medalbase。"
+description: "`heatsvr` 的 ItemBase、掉落與獎勵規則表、TodayMsg、AuthLog、gmacc、舊版表與 medalbase 欄位說明。"
 ---
 
 <Callout type="warn" title="版本說明">
 
-本節內容以 2004 年外洩的 1.6 伺服器端版本為準（1.6-based 分析）。欄位定義與資料內容來自將 1.6 部署的 SQL Server 2014 備份（`db/*_2014.bak`）還原後匯出的 schema，並以 REA 對照 1.6 伺服器端二進位檔驗證。1.9 從未有公開外洩的伺服器端版本，因此本文件不涵蓋 1.9 的資料庫細節。
+本節以 **1.6 版為分析基礎**（源自 2004 年伺服器版本）記錄其 SQL Server 資料庫。資料表與預存程序定義來自將 `db/authsvr_2014.bak`、`db/heatsvr_2014.bak`、`db/heatsvrlog_2014.bak` 與 `db/upgradesvr_2014.bak`（SQL Server 2014 備份，內部版本 `782`）還原後匯出的結構中繼資料與 DDL。欄位可能值說明取自預存程序 SQL 主體、Schema 預設限制、延伸屬性與領域代碼值。**本文件刻意不包含即時資料內容或備份資料列數統計。** 1.9 從未有公開外流的伺服器端，因此不涵蓋 1.9 的資料庫細節。
 
 </Callout>
 
-本頁記錄 `heatsvr` 中的商店物品、掉落/獎勵表、每日公告、`heatsvr` 的在線狀態表 `AuthLog` 與其他/舊版資料表——另外也列出 `LobbySvr.exe` 有查詢、但 2014 備份中缺失的 `medalbase`。
+本頁記錄 `heatsvr` 的商店物品目錄（`ItemBase`）、物品掉落與等級獎勵機率規則表（`GenMapItem`、`GenLevelItem`）、每日公告（`TodayMsg`）、在線狀態表（`AuthLog`）、GM 帳號表（`gmacc`）、憑證／拒絕佇列與韓版 OGB 舊表——另外也記錄被勳章查詢引用、但不在 `db/heatsvr_2014.bak` 內的 `medalbase` 欄位。
+
+### 物品分類代碼（`ItemBase.nType` 與 `nKind`）
+
+`ItemBase.nType` 是物品的大分類，當物品處於裝備狀態時也對應裝備格位編號 `0`–`4`（見 [角色與技能](/zh/database/heatsvr-characters) 頁的 `NewCharInven`）。`ItemBase.nKind` 則是大類底下的子類型：
+
+- 武器類物品的 `nID` 是從 `0` 開始的較小整數區段；制服／外觀物品的 `nID` 位於 `1000` 以上區段。
+- `nMinExp` 是購買／裝備該物品所需的最低角色經驗值（`CharMain.nExp`）：`0` = 無經驗限制，正整數 = 經驗門檻值。
+- `nPrice` 是以金幣計價的購買價格（`nPrice` 為 `0` 或 `NULL` 的物品不可出售換金；出售時退回 `nPrice` 的一半，以整數除法計算）。
+- `nNation` 限制物品可用的國家陣營（`1` = Kronoc、`2` = Cinor、`0` = 不限國家）。
+
+`GenLevelItem` 與 `GenMapItem` 的 `nItemID` 欄均參照 `ItemBase.nID`：
+- **`GenLevelItem`：** 依等級群組分類的獎勵權重表（`nLevel` 群組 `0`–`3` 對應 `nItemID` 與機率百分比 `nPercent`（`0`–`100`），同一 `nLevel` 群組內的 `nPercent` 設計上加總為 `100`）。
+- **`GenMapItem`：** 地圖隨機物品生成規則（依 `nMapID` 區分），受 `nNation`（`0` 全部、`1` Kronoc、`2` Cinor）與等級區間（`nMinLvl`–`nMaxLvl`）限制，並搭配擊殺／死亡條件（`nKill`、`nDead`）與隨機權重（`nRand`）。
 
 ## 商店與掉落規則表
 
 ### ItemBase
 
-商店物品目錄表。由 `LobbySvr.exe` 在啟動時載入記憶體（`SELECT nID, chitemName, nType, nKind, nMinExp, nQuality, nQualityRate, nPrice, nNation FROM itembase ORDER BY nType, nKind, nPrice`——載入函式 `FUN_00412041`）。決定商店清單回應（`0x4302`）、購買時的價格/經驗/國家檢查、半價回收退款；物品名稱與 `heatitem.txt` 一致。
+商店物品目錄表。定義物品的 `nID`、代碼 `chitemName`、大類 `nType`、子類 `nKind`、最低經驗需求 `nMinExp`、品質參數（`nQuality`、`nQualityRate`）、價格 `nPrice` 與國家限制 `nNation`（讀取排序範例：`ORDER BY nType, nKind, nPrice`）。這些定義驅動商店列表、購買資格與扣款、半價出售退款，以及裝備格位匹配。
 
-- `nID` 不是連續編號：武器/手榴彈佔據 `0`–`64`（51 種，缺 `6`、`11`、`34`–`44` 等編號），制服/外觀佔據 `1000`–`1015`（16 種）。`heatitem.txt` 列出的正是相同的 ID 與名稱。
+- 物品 ID 結構：裝備類物品 ID 為從 `0` 開始的較小整數區段，制服／外觀物品則使用 `1000` 以上的區段。`nID` 是主鍵，被物品欄與日誌的物品 ID 欄參照。
 
-- **欄位數:** 9 | **2014 備份中的列數:** 68
-- **Schema 宣告的主鍵:** `nID`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `LobbySvr.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+- **欄位數:** 9
+- **Schema 宣告的主鍵:** `nID` (`PK_ItemBase`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nID` | `int` | NOT NULL | — | PK | 商店物品 ID（`nID`，主鍵，`NOT NULL`）。被 `NewCharInven.nitemIDxx`、交易/掉落/日誌表參照。武器類 ID 介於 `0`–`64`（非連續，51 種武器物品），制服/外觀 ID 為 `1000`–`1015`（16 種）。`0` = `N-9` 近戰刀。 |
-| `chitemName` | `varchar(24)` | NULL | — | — | 物品代碼/名稱字串（`varchar(24)`，允許 `NULL`）。備份全部 68 筆都包著**字面前後 TAB（`\t`）字元**，例如 `'\tM4F1\t'`、`'\tHG53\t'`、`'\tBase_cc0\t'`。顯示時應去除前後空白/Tab。名稱與 `heatitem.txt` 一致。 |
-| `nType` | `int` | NULL | — | — | 物品大分類（`nType`，允許 `NULL`）。對應裝備格編號（移動物品處理 `FUN_0041e7cb` 要求格位 `< 7` 時 `item.nType == 格位編號`）；商店 `0x4301` 篩選也用它（2004 伺服器在 `nType = 4` 時把 `nType = 4` 當通配、忽略 `nKind`）：<br />`0` = 近戰武器/預設刀（`nKind = 0`，僅 `N-9` ID `0`）<br />`1` = 副武器（`nKind = 0` 手槍類、`nKind = 1` 散彈槍類）<br />`2` = 主武器槍械（`nKind = 0` 突擊步槍、`1` 衝鋒槍/卡賓槍、`2` 狙擊槍、`3` 機槍）<br />`3` = 投擲武器/手榴彈（`nKind = 0`：`G61` 破片手榴彈、`FB5` 閃光彈）<br />`4` = 角色制服/外觀（`nKind = 0` 或 `1` 對應性別款式；ID `1000`–`1015`） |
+| `nID` | `int` | NOT NULL | — | PK | 物品 ID（`nID`，`int` 主鍵）：每種商店物品的唯一數值識別碼。武器類裝備物品使用較小的整數 ID，制服／外觀物品使用 `1000` 以上的 ID 區段。 |
+| `chitemName` | `varchar(24)` | NULL | — | — | 物品代碼／名稱字串（`chitemName`，`varchar(24)`）：識別物品模型或制服款式的簡短 ASCII 代碼。字串值前後可能包含空白或 TAB（`\t`）字元，顯示時應予以去除。 |
+| `nType` | `int` | NULL | — | — | 物品大分類（`nType`，`int`）：對已裝備物品而言也對應裝備格編號 `0`–`4`。<br />`0` = 近戰／預設小刀<br />`1` = 副武器（手槍與散彈槍；`nKind` `0` 手槍、`1` 散彈槍）<br />`2` = 主武器槍械（`nKind` `0` 突擊步槍、`1` 衝鋒槍／短卡賓、`2` 狙擊槍、`3` 機槍）<br />`3` = 投擲物／手榴彈（`nKind` `0`）<br />`4` = 角色制服／外觀（`nKind` `0` 或 `1` 對應性別款式） |
 | `nKind` | `int` | NULL | — | — | 大分類底下的子類型（`nKind`，允許 `NULL`）：<br />`nType = 1` 時：`0` = 手槍（`ES92F`、`Grock17`、`D.Eagle` 等），`1` = 散彈槍（`SR590F`、`SFAS-12`、`BNNova` 等）<br />`nType = 2` 時：`0` = 突擊步槍（`M4F1`、`EK47`、`PAMAS`、`M16F2` 等），`1` = 衝鋒槍/短卡賓（`HG53`、`NP5`、`MicroUJI`、`G1`、`F90` 等），`2` = 狙擊槍（`FSG1`、`CCG69`、`NSG90`、`VarretM95`、`Dragonov`），`3` = 機槍（`HM249`、`HM60`、`MINIM` 等）<br />`nType = 4`（制服）時：`0` 或 `1` = 性別款式，對應 `CharMain.nSexType`（`nKind = 0` 為 `Base_cc0`/`cc1` 類命名、`nKind = 1` 為 `Base_cc2`/`cc3` 類命名；與 `NewCharInven.nitemID04` 對照 100% 吻合）<br />`nType = 0` 與 `3` 時：皆為 `0`。 |
-| `nMinExp` | `int` | NULL | — | — | 購買/裝備所需的最低經驗值（`nMinExp`，允許 `NULL`）。在商店購買與移動裝備時與角色 `CharMain.nExp` 比較（不足時購買回 `nReason = 0x23`、移動回 `0x24` 並附上 `nMinExp`）。只出現 3 種值：<br />`0` = 無經驗限制（28 種物品）<br />`148233` = 中階軍階門檻（30 種物品）<br />`4107306` = 高階軍階門檻（10 種高階物品）<br />Client 會把 `nMinExp` 換算成軍階名稱顯示。 |
-| `nQuality` | `int` | NULL | — | — | 物品品質/階級屬性（`nQuality`，允許 `NULL`）。備份 68 筆全部為 `0`（`LobbySvr.exe` 物品載入器會讀取的品質參數）。 |
-| `nQualityRate` | `int` | NULL | — | — | 物品品質比率參數（`nQualityRate`，允許 `NULL`）。備份 68 筆全部為 `0`（與 `nQuality` 配對的比率欄）。 |
-| `nPrice` | `int` | NULL | — | — | 商店購買價格（金幣，`nPrice`，允許 `NULL`）。非負整數（預設刀 `N-9` 與預設手槍/制服為 `0`，最高到 `6,593,000`）。購買扣全額 `nPrice`，出售退 `nPrice / 2`（整數除法）。`nPrice > 200,000` 的物品會被記入 `SelItemLog`（若 `nLogStat` 開啟）；`nPrice == 0` 的物品無法出售（回 `nReason = 0x13`）。 |
+| `nMinExp` | `int` | NULL | — | — | 最低經驗值門檻（`nMinExp`，`int`）：購買或裝備該物品所需的最低角色 `nExp`。`0` = 無經驗限制；正整數 = 所需經驗值門檻（client 會將其換算為軍階標示）。 |
+| `nQuality` | `int` | NULL | — | — | 物品品質參數（`nQuality`，`int`）：從物品定義表載入的物品品質／階級屬性（一般預設品質為 `0`）。 |
+| `nQualityRate` | `int` | NULL | — | — | 物品品質比率參數（`nQualityRate`，`int`）：與 `nQuality` 搭配使用的輔助比率參數（`int`，一般為 `0`）。 |
+| `nPrice` | `int` | NULL | — | — | 物品金幣價格（`nPrice`，`int`）：商店購買物品所需的金幣數。購買時扣除 `nPrice`，出售時退回 `nPrice / 2`（整數除法）。`nPrice` 為 `0` 或 `NULL` 的物品不可出售。 |
 | `nNation` | `int` | NULL | — | — | 物品的國家限制（`nNation`，允許 `NULL`）：<br />`0` = 不限國家（兩個國家都可購買——已在購買處理邏輯驗證：當 `item.nNation == char.nation` 或 `item.nNation == 0` 時允許）<br />`1` = 僅限 Kronoc 購買（例如 `EK47`、`EK21`、`K36P`、`GaliiSAR` 系列武器）<br />`2` = 僅限 Cinor 購買（例如 `M4F1`、`PAMAS`、`M16F2` 系列武器） |
 
-#### 完整物品目錄（`ItemBase` 全部 68 筆，已去 Tab）
+#### `ItemBase` 的 `(nType, nKind)` 分類對照
 
-| `nID` | Item code (`chitemName` trimmed) | `nType` | `nKind` | `nMinExp` | `nPrice` | `nNation` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `0` | `N-9` | `0` | `0` | `0` | `0` | `0` |
-| `1` | `HG53` | `2` | `1` | `148233` | `1552000` | `0` |
-| `2` | `M4F1` | `2` | `0` | `0` | `296000` | `2` |
-| `3` | `EK47` | `2` | `0` | `0` | `296000` | `1` |
-| `4` | `SR590F` | `1` | `1` | `0` | `137000` | `0` |
-| `5` | `FSG1` | `2` | `2` | `0` | `445000` | `0` |
-| `7` | `G61` | `3` | `0` | `0` | `600` | `0` |
-| `8` | `FB5` | `3` | `0` | `0` | `600` | `0` |
-| `9` | `PAMAS` | `2` | `0` | `0` | `181000` | `2` |
-| `10` | `HM249` | `2` | `3` | `0` | `155000` | `0` |
-| `12` | `ES92F` | `1` | `0` | `0` | `0` | `0` |
-| `13` | `EK21` | `2` | `0` | `0` | `100000` | `1` |
-| `14` | `M16F2` | `2` | `0` | `0` | `100000` | `2` |
-| `15` | `NP5` | `2` | `1` | `148233` | `857000` | `0` |
-| `16` | `Grock17` | `1` | `0` | `0` | `353000` | `0` |
-| `17` | `ES92FS` | `1` | `0` | `0` | `0` | `0` |
-| `18` | `EK48` | `2` | `0` | `148233` | `1817000` | `1` |
-| `19` | `SR500` | `1` | `1` | `148233` | `613000` | `0` |
-| `20` | `M4F1RIS` | `2` | `0` | `148233` | `1817000` | `2` |
-| `21` | `SFAS-12` | `1` | `1` | `0` | `233000` | `0` |
-| `22` | `CCG69` | `2` | `2` | `0` | `151000` | `0` |
-| `23` | `HM60` | `2` | `3` | `148233` | `657000` | `0` |
-| `24` | `NP5K` | `2` | `1` | `148233` | `578000` | `0` |
-| `25` | `K36P` | `2` | `0` | `148233` | `1074000` | `1` |
-| `26` | `HM60E3` | `2` | `3` | `148233` | `2544000` | `0` |
-| `27` | `CCG80` | `2` | `2` | `148233` | `921000` | `0` |
-| `28` | `MicroUJI` | `2` | `1` | `0` | `145000` | `0` |
-| `29` | `MINIM` | `2` | `3` | `148233` | `1452000` | `0` |
-| `30` | `G1` | `2` | `1` | `0` | `224000` | `0` |
-| `31` | `PAMAS-C` | `2` | `0` | `148233` | `1074000` | `2` |
-| `32` | `K36C` | `2` | `0` | `0` | `181000` | `1` |
-| `33` | `F90` | `2` | `1` | `4107306` | `5189000` | `0` |
-| `45` | `Grock26` | `1` | `0` | `148233` | `1789000` | `0` |
-| `46` | `D.Eagle` | `1` | `0` | `4107306` | `4841000` | `0` |
-| `47` | `D.Eagle2` | `1` | `0` | `4107306` | `5957000` | `0` |
-| `48` | `SFAS-13` | `1` | `1` | `148233` | `1295000` | `0` |
-| `49` | `BNNova` | `1` | `1` | `148233` | `2917000` | `0` |
-| `50` | `BNM4` | `1` | `1` | `4107306` | `5117000` | `0` |
-| `51` | `G1A1` | `2` | `1` | `0` | `365000` | `0` |
-| `52` | `NP5KDH` | `2` | `1` | `148233` | `3077000` | `0` |
-| `53` | `G2` | `2` | `0` | `148233` | `585000` | `2` |
-| `54` | `HG70` | `2` | `0` | `148233` | `3117000` | `2` |
-| `55` | `HG90` | `2` | `0` | `4107306` | `5333000` | `2` |
-| `56` | `P2000` | `2` | `0` | `4107306` | `6593000` | `2` |
-| `57` | `GaliiSAR` | `2` | `0` | `148233` | `585000` | `1` |
-| `58` | `EUGA1` | `2` | `0` | `148233` | `3117000` | `1` |
-| `59` | `EUGA2` | `2` | `0` | `4107306` | `5333000` | `1` |
-| `60` | `M8A1` | `2` | `0` | `4107306` | `6593000` | `1` |
-| `61` | `HM60E4` | `2` | `3` | `4107306` | `5792000` | `0` |
-| `62` | `NSG90` | `2` | `2` | `148233` | `1845000` | `0` |
-| `63` | `VarretM95` | `2` | `2` | `148233` | `3320000` | `0` |
-| `64` | `Dragonov` | `2` | `2` | `4107306` | `5657000` | `0` |
-| `1000` | `Base_cc0` | `4` | `0` | `0` | `0` | `2` |
-| `1001` | `Base_cc1` | `4` | `0` | `0` | `0` | `1` |
-| `1002` | `Base_cc2` | `4` | `1` | `0` | `0` | `2` |
-| `1003` | `Base_cc3` | `4` | `1` | `0` | `0` | `1` |
-| `1004` | `Desert_ca0` | `4` | `0` | `0` | `300000` | `2` |
-| `1005` | `Desert_ca1` | `4` | `0` | `0` | `300000` | `1` |
-| `1006` | `Desert_ca2` | `4` | `1` | `0` | `300000` | `2` |
-| `1007` | `Desert_ca3` | `4` | `1` | `0` | `300000` | `1` |
-| `1008` | `Jungle_cb0` | `4` | `0` | `148233` | `760000` | `2` |
-| `1009` | `Jungle_cb1` | `4` | `0` | `148233` | `760000` | `1` |
-| `1010` | `Jungle_cb2` | `4` | `1` | `148233` | `760000` | `2` |
-| `1011` | `Jungle_cb3` | `4` | `1` | `148233` | `760000` | `1` |
-| `1012` | `Urban_cb0` | `4` | `0` | `148233` | `1860000` | `2` |
-| `1013` | `Urban_cb1` | `4` | `0` | `148233` | `1860000` | `1` |
-| `1014` | `Urban_cb2` | `4` | `1` | `148233` | `1860000` | `2` |
-| `1015` | `Urban_cb3` | `4` | `1` | `148233` | `1860000` | `1` |
-
-#### 依 `(nType, nKind)` 分類彙整
-
-| `nType` | `nKind` | 分類說明 | 數量 | `nID` = 物品代碼（`nNation`：`1` Kronoc、`2` Cinor、`0` 通用） |
+| `nType` | `nKind` | 分類含義 | 一般 `nID` 區段 | 對應的裝備格位 |
 | --- | --- | --- | --- | --- |
-| `0` | `0` | 近戰武器 / 預設刀 | 1 | `0` N-9 |
-| `1` | `0` | 手槍 | 6 | `12` ES92F, `16` Grock17, `17` ES92FS, `45` Grock26, `46` D.Eagle, `47` D.Eagle2 |
-| `1` | `1` | 散彈槍 | 6 | `4` SR590F, `19` SR500, `21` SFAS-12, `48` SFAS-13, `49` BNNova, `50` BNM4 |
-| `2` | `0` | 突擊步槍 | 18 | `2` M4F1, `3` EK47, `9` PAMAS, `13` EK21, `14` M16F2, `18` EK48, `20` M4F1RIS, `25` K36P, `31` PAMAS-C, `32` K36C, `53` G2, `54` HG70, `55` HG90, `56` P2000, `57` GaliiSAR, `58` EUGA1, `59` EUGA2, `60` M8A1 |
-| `2` | `1` | 衝鋒槍 / 短卡賓槍 | 8 | `1` HG53, `15` NP5, `24` NP5K, `28` MicroUJI, `30` G1, `33` F90, `51` G1A1, `52` NP5KDH |
-| `2` | `2` | 狙擊槍 | 6 | `5` FSG1, `22` CCG69, `27` CCG80, `62` NSG90, `63` VarretM95, `64` Dragonov |
-| `2` | `3` | 機槍 | 5 | `10` HM249, `23` HM60, `26` HM60E3, `29` MINIM, `61` HM60E4 |
-| `3` | `0` | 手榴彈 / 投擲武器 | 2 | `7` G61, `8` FB5 |
-| `4` | `0` | 制服外觀——款式 0（對應 `nSexType = 0`） | 8 | `1000` Base_cc0, `1001` Base_cc1, `1004` Desert_ca0, `1005` Desert_ca1, `1008` Jungle_cb0, `1009` Jungle_cb1, `1012` Urban_cb0, `1013` Urban_cb1 |
-| `4` | `1` | 制服外觀——款式 1（對應 `nSexType = 1`） | 8 | `1002` Base_cc2, `1003` Base_cc3, `1006` Desert_ca2, `1007` Desert_ca3, `1010` Jungle_cb2, `1011` Jungle_cb3, `1014` Urban_cb2, `1015` Urban_cb3 |
+| `0` | `0` | 近戰武器／小刀類 | Low integer (`0`+) | `nitemID00` |
+| `1` | `0` | 手槍 | 較小整數（`0` 以上） | `nitemID01` |
+| `1` | `1` | 散彈槍 | 較小整數（`0` 以上） | `nitemID01` |
+| `2` | `0` | 突擊步槍 | 較小整數（`0` 以上） | `nitemID02` |
+| `2` | `1` | 衝鋒槍／短卡賓槍 | 較小整數（`0` 以上） | `nitemID02` |
+| `2` | `2` | 狙擊槍 | 較小整數（`0` 以上） | `nitemID02` |
+| `2` | `3` | 機槍 | 較小整數（`0` 以上） | `nitemID02` |
+| `3` | `0` | 手榴彈／投擲武器 | 較小整數（`0` 以上） | `nitemID03` |
+| `4` | `0` | 角色制服／外觀款式 `0`（搭配 `nSexType = 0`） | `1000` 以上區段 | `nitemID04` |
+| `4` | `1` | 角色制服／外觀款式 `1`（搭配 `nSexType = 1`） | `1000` 以上區段 | `nitemID04` |
 
 ### GenMapItem
 
-各地圖隨機物品掉落規則表（備份中 `14` 張地圖 × 每張 `11` 條規則）。`LobbySvr.exe` 啟動時載入（`SELECT nMapId, nDead, nItemID, nKill, nRand, nNation, nMinLvl, nMaxLvl FROM GenMapItem`）。每條規則指定地圖（`nMapID`）、國家限制（`nNation`）、等級區間（`nMinLvl`–`nMaxLvl`）、擊殺/死亡條件（`nKill`、`nDead`）、隨機權重（`nRand`）與給予的物品（`nItemID` → `ItemBase.nID`）。
+地圖隨機物品生成規則表。每條規則定義適用地圖（`nMapID`）、國家限制（`nNation`：`0` 全部、`1` Kronoc、`2` Cinor）、等級區間（`nMinLvl`–`nMaxLvl`）、擊殺／死亡條件（`nKill`、`nDead`）、隨機權重（`nRand`）以及要給予的物品（`nItemID` → `ItemBase.nID`）。
 
-- **欄位數:** 9 | **2014 備份中的列數:** 154
-- **Schema 宣告的主鍵:** `nidx`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `LobbySvr.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+- **欄位數:** 9
+- **Schema 宣告的主鍵:** `nidx` (`PK_RandMapItemTest`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 列 ID（`nidx`，主鍵）。備份共 154 筆（`14` 張地圖 × 每張地圖 `11` 條掉落規則）。 |
-| `nMapID` | `int` | NOT NULL | — | — | 此掉落規則適用的地圖 ID（`nMapID`，`NOT NULL`）。觀測到 14 個地圖 ID（`0`–`5`、`8`–`15`），每張地圖各 11 條規則。 |
-| `nNation` | `int` | NULL | — | — | 此掉落規則的國家限制（`nNation`，允許 `NULL`）。`0` = 不限國家（`98` 筆）、`1` = 僅 Kronoc（`28` 筆）、`2` = 僅 Cinor（`28` 筆）。 |
-| `nMinLvl` | `int` | NULL | — | — | 可參與此掉落的最低等級/階級範圍下限（`nMinLvl`，允許 `NULL`）。觀測值 `0`（28 筆）、`1`（56 筆）、`2`（42 筆）、`3`（28 筆）。 |
-| `nMaxLvl` | `int` | NULL | — | — | 可參與此掉落的等級/階級範圍上限（`nMaxLvl`，允許 `NULL`）。觀測值 `1`、`2`、`3` 及 `10`（`10` 搭配 `nMinLvl = 0` 作為寬上限，各 42 筆）。與 `nMinLvl` 組成 `[min, max]` 等級區間。 |
-| `nKill` | `int` | NULL | — | — | 觸發隨機物品生成的擊殺數條件門檻（`nKill`，允許 `NULL`）。觀測值 `3`（44 筆）、`5`（44 筆）、`6`（66 筆）。與 `nDead`、`nRand` 配合判定隨機掉落。 |
-| `nDead` | `int` | NULL | — | — | 掉落規則的死亡數條件（`nDead`，允許 `NULL`）。備份 154 筆全部為 `0`。 |
-| `nRand` | `int` | NULL | — | — | 隨機擲骰權重/機率參數（`nRand`，允許 `NULL`）。觀測值 `5`、`10`、`20`、`50`、`100`、`200`、`300`——數值越大，在符合條件的規則中相對權重越高。 |
-| `nItemID` | `int` | NULL | — | — | 規則觸發時生成的物品 ID（`nItemID`，允許 `NULL`）。對應 `ItemBase.nID`（觀測 `1`–`5`、`7`、`8`、`10`、`13`、`14`、`15`——基礎/中階武器與手榴彈）。 |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | 掉落規則主鍵（`nidx`，`int IDENTITY(1,1)`）：地圖掉落規則列的自動遞增識別主鍵。 |
+| `nMapID` | `int` | NOT NULL | — | — | 地圖 ID（`nMapID`，`int`）：此掉落規則適用的地圖識別碼（`NOT NULL`）。 |
+| `nNation` | `int` | NULL | — | — | 此掉落規則的國家限制（`nNation`，`int`）：`0` = 適用所有國家，`1` = 僅限 Kronoc，`2` = 僅限 Cinor。 |
+| `nMinLvl` | `int` | NULL | — | — | 最低等級下限（`nMinLvl`，`int`）：此掉落規則資格區間的等級／階級下限值（`0` = 不設下限）。 |
+| `nMaxLvl` | `int` | NULL | — | — | 最高等級上限（`nMaxLvl`，`int`）：此掉落規則資格區間的等級／階級上限值。 |
+| `nKill` | `int` | NULL | — | — | 擊殺門檻條件（`nKill`，`int`）：此掉落規則的擊殺次數門檻條件。 |
+| `nDead` | `int` | NULL | — | — | 死亡數條件（`nDead`，`int`）：地圖隨機物品生成規則中與 `nKill` 搭配的死亡次數條件值。 |
+| `nRand` | `int` | NULL | — | — | 隨機權重參數（`nRand`，`int`）：相對隨機擲骰權重／機率參數；數值越大，在符合條件的規則中相對權重越高。 |
+| `nItemID` | `int` | NULL | — | — | 要生成的物品（`nItemID`，`int`）：此掉落規則觸發時給予的物品 `ItemBase.nID`。 |
 
 ### GenLevelItem
 
-各等級群組物品獎勵機率表（備份中分屬 `0`–`3` 共 4 個 `nLevel` 群組）。由 `LobbySvr.exe` 讀取（`SELECT nLevel, nItemID, nPercent FROM GenLevelItem`）。每個 `nLevel` 群組內的 `nPercent` 加總都恰好是 `100`。
+依等級群組分類的物品獎勵機率表。`nLevel` 分群鍵（定義為 `0`–`3` 的群組值）搭配 `nItemID`（參照 `ItemBase.nID`）與 `nPercent`；同一 `nLevel` 群組內各項目的 `nPercent` 權重設計上相加為 `100`。
 
-- **欄位數:** 4 | **2014 備份中的列數:** 19
-- **Schema 宣告的主鍵:** `nIdx`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `LobbySvr.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+- **欄位數:** 4
+- **Schema 宣告的主鍵:** `nIdx` (`PK_GenLevelItem`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 代理主鍵（備份 19 筆）。 |
-| `nLevel` | `int` | NULL | — | — | 獎勵所屬的等級/階級群組（`nLevel`，允許 `NULL`）。觀測值為 `0`、`1`、`2`、`3`（4 個級別群組，分別有 2、6、6、5 筆）。 |
-| `nItemID` | `int` | NULL | — | — | 獎勵物品 ID（`nItemID`，允許 `NULL`）。對應 `ItemBase.nID`（觀測 ID `1`（`HG53`）、`4`、`5`、`7`、`8`、`10`、`13`、`14`、`15`——武器與手榴彈）。 |
-| `nPercent` | `int` | NULL | — | — | 在該 `nLevel` 群組內的中獎百分比權重（`nPercent`，允許 `NULL`）。觀測值 `5`、`7`、`9`、`10`、`16`、`30`、`35`、`50`。**每個 `nLevel` 群組加總都剛好等於 `100`**（`0`→100、`1`→100、`2`→100、`3`→100），即真正的百分比配置。 |
-
-#### `GenLevelItem` 機率分組明細
-
-| `nLevel` 群組 | 項目（`nItemID` × `nPercent`%） | `nPercent` 總和 |
-| --- | --- | --- |
-| `0` | `7` (G61) `50`%, `8` (FB5) `50`% | `100` |
-| `1` | `7` (G61) `30`%, `8` (FB5) `30`%, `4` (SR590F) `16`%, `15` (NP5) `10`%, `13` (EK21) `7`%, `14` (M16F2) `7`% | `100` |
-| `2` | `7` (G61) `30`%, `8` (FB5) `30`%, `4` (SR590F) `16`%, `1` (HG53) `10`%, `13` (EK21) `7`%, `14` (M16F2) `7`% | `100` |
-| `3` | `7` (G61) `35`%, `8` (FB5) `35`%, `4` (SR590F) `16`%, `10` (HM249) `9`%, `5` (FSG1) `5`% | `100` |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | 獎勵列主鍵（`nIdx`，`int IDENTITY(1,1)`）：等級獎勵機率項目的自動遞增識別碼。 |
+| `nLevel` | `int` | NULL | — | — | 獎勵等級／階級群組（`nLevel`，`int`）：將物品獎勵機率分組的群組鍵（`0`–`3` 等級群組）。 |
+| `nItemID` | `int` | NULL | — | — | 獎勵物品 ID（`nItemID`，`int`）：參照此獎勵項目所發放的物品 `ItemBase.nID`。 |
+| `nPercent` | `int` | NULL | — | — | 獎勵機率百分比（`nPercent`，`int`）：該物品在其 `nLevel` 群組內的中獎百分比（`0`–`100`）；設計上每個 `nLevel` 群組的權重加總為 `100`。 |
 
 ## 大廳狀態、公告與 GM 表
 
 ### TodayMsg
 
-每日公告/橫幅訊息堆疊表。取 `nIdx` 最大的一列作為今日訊息（`SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nidx DESC`）。由 `LobbySvr.exe` 和 `ServiceManager.exe` 以 inline `insert into todaymsg(chmsg)` 追加寫入。（注意：與 `UpgradeSvr` 讀取的 `upgradesvr.ini` `[TodayMessage] TMessage` 網址是不同來源。）
+每日公告／橫幅訊息表。最新一則訊息依 `nIdx` 遞減排序取得（`SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nidx DESC`），新公告以 `INSERT INTO TodayMsg` 加入。
 
-- **欄位數:** 2 | **2014 備份中的列數:** 1
-- **Schema 宣告的主鍵:** `nIdx`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `LobbySvr.exe`, `ServiceManager.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）
+- **欄位數:** 2
+- **Schema 宣告的主鍵:** `nIdx` (`PK_TodayMsg`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 序號與主鍵（`nIdx`）。系統用 `SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nidx DESC` 取最新一則訊息（備份中 1 筆，`nIdx = 6`）。 |
-| `chMsg` | `ntext` | NOT NULL | — | — | 每日公告/橫幅訊息文字（`chMsg`，`ntext`，`NOT NULL`）。由 `LobbySvr` inline SQL（`values('%s')`）或 `ServiceManager`（`values(N'%s')`）追加寫入，讀取時取 `nIdx` 最大的一筆。 |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | 訊息序號 ID（`nIdx`，`int IDENTITY(1,1)`）：自動遞增主鍵；最大的 `nIdx` 代表最新的一則訊息。 |
+| `chMsg` | `ntext` | NOT NULL | — | — | 公告訊息文字（`chMsg`，`ntext`，`NOT NULL`）：每日公告／橫幅文字。最新一則公告以 `SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nIdx DESC` 取得。 |
 
 ### AuthLog
 
-`heatsvr` 內的在線帳號狀態表（與 `authsvr.AuthLog` 結構不同）。每個帳號一列（`chAccount` 主鍵）。記錄登入/登出 IP、時間與在線旗標 `nstat`（`1` 在線中、`0` 已登出），由 **`heatsvr.HEATGAME_LOGIN_CHN` 與 `heatsvr.HEATGAME_LOGOUT_CHN`** 寫入（由 LMSvr 與 LobbySvr 在預設資料庫為 `heatsvr` 的 DSN 連線上呼叫，例如 `DSN = HeatSvr`）。`HEATGAME_LOGOUT_CHN` 登出時還會結算遊戲時間獎金。
+`heatsvr` 內的帳號在線狀態表（結構不同於 `authsvr.AuthLog`）。每個帳號一列（`chAccount` 為 PK），記錄登入／登出 IP、連線／斷線時間與在線旗標 `nstat`（`1` = 在線、`0` = 離線），由 **`heatsvr.HEATGAME_LOGIN_CHN`** 與 **`heatsvr.HEATGAME_LOGOUT_CHN`** 維護。`HEATGAME_LOGOUT_CHN` 也會在登出時依遊戲時間結算並累加 `CharMain.nMoney`。
 
-- 此表**沒有** `idx`、`chCharName` 或 `nlobbysvrid` 欄位，因此 `LobbySvr.exe` 中的 `insert into authlog(chaccount, chcharname, ..., nlobbysvrid, chconnectip)` 與 `SELECT TOP 10 idx, ...` 字串對應的是 **`authsvr.AuthLog`** 而非本表。若在預設連到這份 2014 `heatsvr` schema 的連線上執行這些 SQL，會因找不到欄位而回傳錯誤（LobbySvr 的 ODBC 包裝函式會回傳失敗狀態而不會讓程序崩潰）。
+- 此表**沒有** `idx`、`chCharName` 或 `nlobbysvrid` 欄——這些欄位屬於 `authsvr.AuthLog`。對 `heatsvr.AuthLog` 執行含 `nlobbysvrid` 的 SQL 會發生無效欄位錯誤。
 
-- **欄位數:** 7 | **2014 備份中的列數:** 5,833
-- **Schema 宣告的主鍵:** `chAccount`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 二進位中的 inline SQL 字串見於 `AuthSvr.exe`, `LMSvr.exe`, `LobbySvr.exe`, `ServiceManager.exe`（未帶前綴的表名依各連線 DSN 預設資料庫解析）；會讀寫此表的預存程序：`HEATGAME_LOGIN_CHN`, `HEATGAME_LOGOUT_CHN`；含有其中部分程序 `EXEC` 字串的二進位檔：`LMSvr.exe`（需依各程序的實際 DSN 路由判斷，有些程序實際位於其他資料庫）
+- **欄位數:** 7
+- **Schema 宣告的主鍵:** `chAccount` (`PK_AuthLog`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `chAccount` | `nvarchar(50)` | NOT NULL | — | PK | 帳號名稱（`nvarchar(50)`）。**本表主鍵**（每個帳號一列；不同於 `authsvr.AuthLog` 以多列記錄多次工作階段）。 |
+| `chAccount` | `nvarchar(50)` | NOT NULL | — | PK | 帳號名稱（`chAccount`，`nvarchar(50)`）：本表主鍵——每個帳號對應一列在線狀態資料。 |
 | `chConnectIP` | `varchar(32)` | NULL | — | — | 在每次登入與登出時由 `heatsvr.HEATGAME_LOGIN_CHN` / `HEATGAME_LOGOUT_CHN` 更新的 client IP 位址（`varchar(32)`）。 |
 | `tConnect` | `datetime` | NOT NULL | — | — | 最後一次登入時間（`datetime`，`NOT NULL`，無預設值）。登入時設為 `GETDATE()`；若登出時找不到既有列，`HEATGAME_LOGOUT_CHN` 的 INSERT 分支也會寫入當下時間。 |
 | `tDisconnect` | `datetime` | NULL | — | — | 最後一次登出時間（`datetime`，允許 `NULL`，無預設值）。首次登出前為 `NULL`；由 `HEATGAME_LOGOUT_CHN` 更新為 `GETDATE()`（注意：在線狀態由 `nstat` 表示，而非用 `tDisconnect = 0`）。 |
-| `nPayType` | `int` | NULL | `0` | — | 付費/計費類型（`int`，預設 `0`）。備份中非 `NULL` 的資料全為 `0`（5,833 筆中有 10 筆為 `NULL`）。登入/登出預存程序不會修改此欄。 |
-| `nhy` | `int` | NULL | `0` | — | 計費/VIP 旗標相關欄位（`int`，預設 `0`）。備份中非 `NULL` 的值全為 `0`（10 筆為 `NULL`）；1.6 登入/登出預存程序未寫入此欄。 |
-| `nstat` | `int` | NOT NULL | `0` | — | 由 `heatsvr.HEATGAME_LOGIN_CHN` / `HEATGAME_LOGOUT_CHN` 維護的在線狀態：`1` = 目前登入中/在線（備份中 `16` 筆），`0` = 已登出（`5,817` 筆）。預設 `0`，`NOT NULL`。 |
+| `nPayType` | `int` | NULL | `0` | — | 付費類型代碼（`nPayType`，`int`，預設 `0`）：帳號工作階段的付費／計費類別代碼；`int` 可為 `NULL`，預設值 `0`。 |
+| `nhy` | `int` | NULL | `0` | — | 計費輔助旗標（`nhy`，`int`，預設 `0`）：與計費相關的輔助整數欄位（預設 `0`，預存程序不會修改它）。 |
+| `nstat` | `int` | NOT NULL | `0` | — | 在線狀態旗標（`nstat`，`int`，`NOT NULL`，預設 `0`）：`1` = 已登入／目前在線（由 `HEATGAME_LOGIN_CHN` 設定），`0` = 已登出／離線（由 `HEATGAME_LOGOUT_CHN` 設定）。 |
 
 ### gmacc
 
-GM（遊戲管理員）帳號表。儲存 GM 登入帳號（`accname` 主鍵）、明碼密碼（`accpass`）、狀態/權限代碼（`stat`，兩筆皆為 `0`）與 GM 顯示名稱（`Gname`）。未出現在 1.6 `LobbySvr.exe` SQL 字串中——由 GM/管理工具直接以 SQL 存取，或在此版本中未接線。
+GM（Game Master，遊戲管理員）帳號表。存放 GM 登入名稱（`accname` PK）、明碼密碼（`accpass`）、狀態／權限代碼（`stat`）與 GM 顯示名稱（`Gname`）。可由 GM 管理工具直接以 SQL 存取。
 
-- **欄位數:** 4 | **2014 備份中的列數:** 2
-- **Schema 宣告的主鍵:** `accname`
-- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
+- **欄位數:** 4
+- **Schema 宣告的主鍵:** `accname` (`PK_gmacc`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `accname` | `nvarchar(10)` | NOT NULL | — | PK | GM 帳號登入名稱（`accname`，`nvarchar(10)`）。GM 帳號表主鍵（備份 2 筆）。未出現在 1.6 `LobbySvr.exe` 的主要 SQL 字串中（獨立 GM 工具用表）。 |
+| `accname` | `nvarchar(10)` | NOT NULL | — | PK | GM 帳號名稱（`accname`，`nvarchar(10)`）：GM（遊戲管理員）帳號的主鍵登入識別碼。 |
 | `accpass` | `nvarchar(10)` | NOT NULL | — | — | GM 帳號密碼（`accpass`，`nvarchar(10)`）。明碼密碼欄（本文檔不列出真實密碼）。 |
-| `stat` | `smallint` | NOT NULL | `0` | — | GM 帳號狀態/權限旗標（`stat`，`smallint`，`NOT NULL`，預設 `0`）。備份 2 筆皆為 `0`（狀態或權限等級代碼，無 CHECK 限制）。 |
+| `stat` | `smallint` | NOT NULL | `0` | — | GM 帳號狀態／權限代碼（`stat`，`smallint`，`NOT NULL`，預設 `0`）：狀態或權限級別代碼（預設為 `0`）。 |
 | `Gname` | `nvarchar(20)` | NOT NULL | — | — | GM 顯示名稱/暱稱（`Gname`，`nvarchar(20)`，`NOT NULL`，注意開頭 `G` 為大寫）。該 GM 帳號的顯示名稱。 |
 
 ## 韓版舊制與憑證資料表
 
 ### t_certificate
 
-付費/憑證使用者狀態表。被 `heatsvr` 的 `GetCertificate`、`AppedCertificate`（這兩個沒有出現在 1.6 二進位 `EXEC` 字串中——屬外部/舊版呼叫）以及 **`HEATGAME_GET_GAMEROOM_CHN`**（由 **`AuthSvr.exe`** 透過 `[ChnCertiDB] DSN = HeatSvr` 連線呼叫，連到 `heatsvr`——但該程序結尾把結果寫死成 `100`）引用。另外 `GetCertificate_test` 指向不存在的 `t_certificate_test` 表。
+付費／憑證使用者狀態表。被 `heatsvr` 預存程序 `GetCertificate`、`AppedCertificate` 與 `HEATGAME_GET_GAMEROOM_CHN` 引用。注意 `HEATGAME_GET_GAMEROOM_CHN` 結尾會將 `@ReturnValue` 無條件設為 `100` 後 `SELECT`，因此其 `SELECT` 結果恆為 `100`。另外 `GetCertificate_test` 指向同名的 `t_certificate_test` 表（需確認存在）。
 
-- **欄位數:** 4 | **2014 備份中的列數:** 588
+- **欄位數:** 4
 - **Schema 宣告的主鍵:** 未宣告主鍵
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`AppedCertificate`, `GetCertificate`
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `tc_aid` | `int` | NOT NULL | — | — | 數值帳號 ID（`tc_aid`，`int`，`NOT NULL`）。與 `tc_user_id` 對應的數值使用者編號（備份觀測 `124`–`481703`）。未設主鍵。 |
-| `tc_certificate` | `int` | NULL | — | — | 憑證/付費使用者狀態旗標（`tc_certificate`，`int`，允許 `NULL`）。備份 588 筆全部為 `1`。在 `heatsvr.HEATGAME_GET_GAMEROOM_CHN` 中的判斷邏輯：<br />`1` = 已認證/付費使用者（檢查 `tc_room_expired_date` 是否晚於 `GETDATE()`：未過期→`100`、已過期→`1`）<br />`2` = 被拒絕/未認證使用者（程序內原本回 `0`）<br />`NULL` / 其他 = 原本回 `0`<br />但該程序最後有一句無條件覆寫 `set @ReturnValue = 100`（註解 `--直接返回100`），所以此備份版本實際**永遠回傳 `100`**，上述判斷結果都會被蓋掉！ |
+| `tc_aid` | `int` | NOT NULL | — | — | 數值帳號 ID（`tc_aid`，`int`，`NOT NULL`）：與 `tc_user_id` 對應的帳號數值識別碼。 |
+| `tc_certificate` | `int` | NULL | — | — | 憑證／付費使用者狀態代碼（`tc_certificate`，`int`）：`1` = 已認證／付費使用者；`2` = 被拒絕／未認證使用者（`NULL` = 未知）。注意預存程序 `HEATGAME_GET_GAMEROOM_CHN` 結尾有無條件覆寫回傳值為 `100` 的語句，因此無論此欄為何，該程序的 `SELECT` 結果一律是 `100`。 |
 | `tc_user_id` | `varchar(64)` | NOT NULL | — | — | 使用者帳號字串（`tc_user_id`，`varchar(64)`，`NOT NULL`）。`GetCertificate` 與 `HEATGAME_GET_GAMEROOM_CHN` 的查詢鍵（`WHERE tc_user_id = @MemberID`）。 |
-| `tc_room_expired_date` | `datetime` | NULL | — | — | 付費憑證/包房到期時間（`tc_room_expired_date`，`datetime`，允許 `NULL`）。備份 588 筆皆有值（`2004-09-29` 至 `2004-09-30`）。預存程序內會拿來跟 `GETDATE()` 比較（但結尾被覆寫回 `100`）。注意 `AppedCertificate` 的 INSERT 不會寫入此欄（這些備份列是由外部或舊版流程連同到期日寫入的）。 |
+| `tc_room_expired_date` | `datetime` | NULL | — | — | 憑證／付費房間到期日（`tc_room_expired_date`，`datetime`）：在憑證檢查邏輯中與 `GETDATE()` 比較的可選到期時間戳記（可為 `NULL`）。 |
 
 ### T_REJECT_QUEUE
 
-被拒絕使用者佇列表。由 `heatsvr.HEATGAME_GET_REJECTED_USER` 消費（讀出去重後的 `TC_USER_ID` 到暫存表、從佇列刪除並回傳 ID 清單）。未出現在 1.6 伺服器二進位的 `EXEC` 字串中（屬外部計費/防沉迷中介掛鉤）。
+被拒絕使用者佇列表。由預存程序 `heatsvr.HEATGAME_GET_REJECTED_USER` 消費（將不同的 `TC_USER_ID` 選入暫存表、從佇列刪除並回傳使用者 ID）。屬外部計費／防沉迷中介層使用的介接表。
 
-- **欄位數:** 3 | **2014 備份中的列數:** 0
+- **欄位數:** 3
 - **Schema 宣告的主鍵:** 未宣告主鍵
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`HEATGAME_GET_REJECTED_USER`
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
 | `IDX` | `int` | NOT NULL | — | — | 佇列項目編號（`IDX`，`int`，`NOT NULL`，非自動遞增，無主鍵）。韓式計費拒絕佇列表的編號欄。 |
-| `TC_USER_ID` | `varchar(64)` | NOT NULL | — | — | 要被拒絕/剔除的使用者 ID（`TC_USER_ID`，`varchar(64)`，`NOT NULL`）。由 `heatsvr.HEATGAME_GET_REJECTED_USER` 去重複後選入暫存表 `##TMP_REJECT_QUEUE`，接著刪除 `T_REJECT_QUEUE` 中對應的列並回傳去重後的 `TC_USER_ID` 清單（備份中此表為空）。 |
-| `CREATE_DATE` | `datetime` | NOT NULL | — | — | 佇列項目建立時間（`CREATE_DATE`，`datetime`，`NOT NULL`）。該使用者 ID 被加入拒絕佇列的時間（備份為空表）。 |
+| `TC_USER_ID` | `varchar(64)` | NOT NULL | — | — | 被拒絕的使用者 ID（`TC_USER_ID`，`varchar(64)`，`NOT NULL`）：存放在拒絕佇列中的使用者識別字串；由 `HEATGAME_GET_REJECTED_USER` 取出並移除後回傳。 |
+| `CREATE_DATE` | `datetime` | NOT NULL | — | — | 佇列項目時間（`CREATE_DATE`，`datetime`，`NOT NULL`）：該使用者 ID 加入拒絕佇列的時間。 |
 
 ### OGB_TB_LOGIN_LOG
 
-`heatsvr` 中的韓版舊 OGB 登入日誌表（無主鍵）。與 `authsvr` 中相同的 5 欄 OGB 結構。1.6 中文版伺服器二進位檔未使用。
+`heatsvr` 內的舊版韓服 OGB 登入日誌表（無主鍵）。與 `authsvr` 中相同 5 欄 OGB 結構，1.6 版預存程序未引用。
 
-- **欄位數:** 5 | **2014 備份中的列數:** 0
+- **欄位數:** 5
 - **Schema 宣告的主鍵:** 未宣告主鍵
-- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | 記錄序號（`decimal(18,0)`，`NOT NULL`）。韓版舊 OGB 登入日誌表中的數值序號（未設主鍵；備份中 0 筆）。 |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | 使用者/帳號 ID 字串（`varchar(64)`，`NOT NULL`）。由韓版 OGB 計費/驗證閘道記錄的帳號 ID（與 `AccountMain` 的 Unicode 欄位不同；此表為空且未被 1.6 中文版二進位檔使用）。 |
-| `time` | `datetime` | NOT NULL | — | — | 事件時間戳記（`datetime`，`NOT NULL`）。舊版 OGB 日誌表中的登入/登出事件時間（備份為空表）。 |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP 字串（`varchar(20)`，`NOT NULL`）。OGB 登入/登出記錄中的使用者 IP（備份為空表）。 |
-| `status` | `int` | NULL | — | — | OGB 計費/驗證狀態代碼（`int`，允許 `NULL`）。附加在 OGB 閘道事件上的狀態/結果代碼（無 CHECK 限制；備份為空表，且未被 1.6 中文版伺服器 SQL 字串讀寫）。 |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB 記錄序號（`serial`，`decimal(18,0)`，`NOT NULL`）：舊版 OGB 計費日誌表中某筆記錄的數值序號。 |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB 使用者 ID 字串（`user_id`，`varchar(64)`，`NOT NULL`）：由舊版 OGB 閘道表記錄的帳號識別字串。 |
+| `time` | `datetime` | NOT NULL | — | — | 事件時間（`time`，`datetime`，`NOT NULL`）：所記錄的 OGB 登入或登出事件發生的日期與時間。 |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | 使用者 IP 位址字串（`user_ip`，`varchar(20)`，`NOT NULL`）：為舊版 OGB 閘道事件記錄的 client IP 文字。 |
+| `status` | `int` | NULL | — | — | OGB 狀態代碼（`status`，`int`）：為舊版 OGB 登入或登出閘道事件記錄的可空整數狀態／結果代碼。 |
 
 ### OGB_TB_LOGIN_LOGOUT_LOG
 
-`heatsvr` 中的韓版舊 OGB 登入與登出日誌表（無主鍵）。相同的 OGB 結構；1.6 中文版二進位檔未使用。
+`heatsvr` 內的舊版韓服 OGB 登入＋登出日誌表（無主鍵）。同 OGB 結構，1.6 版預存程序未引用。
 
-- **欄位數:** 5 | **2014 備份中的列數:** 0
+- **欄位數:** 5
 - **Schema 宣告的主鍵:** 未宣告主鍵
-- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | 記錄序號（`decimal(18,0)`，`NOT NULL`）。韓版舊 OGB 登入日誌表中的數值序號（未設主鍵；備份中 0 筆）。 |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | 使用者/帳號 ID 字串（`varchar(64)`，`NOT NULL`）。由韓版 OGB 計費/驗證閘道記錄的帳號 ID（與 `AccountMain` 的 Unicode 欄位不同；此表為空且未被 1.6 中文版二進位檔使用）。 |
-| `time` | `datetime` | NOT NULL | — | — | 事件時間戳記（`datetime`，`NOT NULL`）。舊版 OGB 日誌表中的登入/登出事件時間（備份為空表）。 |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP 字串（`varchar(20)`，`NOT NULL`）。OGB 登入/登出記錄中的使用者 IP（備份為空表）。 |
-| `status` | `int` | NULL | — | — | OGB 計費/驗證狀態代碼（`int`，允許 `NULL`）。附加在 OGB 閘道事件上的狀態/結果代碼（無 CHECK 限制；備份為空表，且未被 1.6 中文版伺服器 SQL 字串讀寫）。 |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB 記錄序號（`serial`，`decimal(18,0)`，`NOT NULL`）：舊版 OGB 計費日誌表中某筆記錄的數值序號。 |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB 使用者 ID 字串（`user_id`，`varchar(64)`，`NOT NULL`）：由舊版 OGB 閘道表記錄的帳號識別字串。 |
+| `time` | `datetime` | NOT NULL | — | — | 事件時間（`time`，`datetime`，`NOT NULL`）：所記錄的 OGB 登入或登出事件發生的日期與時間。 |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | 使用者 IP 位址字串（`user_ip`，`varchar(20)`，`NOT NULL`）：為舊版 OGB 閘道事件記錄的 client IP 文字。 |
+| `status` | `int` | NULL | — | — | OGB 狀態代碼（`status`，`int`）：為舊版 OGB 登入或登出閘道事件記錄的可空整數狀態／結果代碼。 |
 
 ### OGB_TB_LOGOUT_LOG
 
-`heatsvr` 中的韓版舊 OGB 登出日誌表（無主鍵）。相同的 OGB 結構；1.6 中文版二進位檔未使用。
+`heatsvr` 內的舊版韓服 OGB 登出日誌表（無主鍵）。同 OGB 結構，1.6 版預存程序未引用。
 
-- **欄位數:** 5 | **2014 備份中的列數:** 0
+- **欄位數:** 5
 - **Schema 宣告的主鍵:** 未宣告主鍵
-- **二進位中觀測到的存取路徑：** 無（1.6 `.exe` 中無直接 inline SQL 或 `EXEC` 字串——由外部工具存取或在此版本中未使用）。
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | 記錄序號（`decimal(18,0)`，`NOT NULL`）。韓版舊 OGB 登入日誌表中的數值序號（未設主鍵；備份中 0 筆）。 |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | 使用者/帳號 ID 字串（`varchar(64)`，`NOT NULL`）。由韓版 OGB 計費/驗證閘道記錄的帳號 ID（與 `AccountMain` 的 Unicode 欄位不同；此表為空且未被 1.6 中文版二進位檔使用）。 |
-| `time` | `datetime` | NOT NULL | — | — | 事件時間戳記（`datetime`，`NOT NULL`）。舊版 OGB 日誌表中的登入/登出事件時間（備份為空表）。 |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP 字串（`varchar(20)`，`NOT NULL`）。OGB 登入/登出記錄中的使用者 IP（備份為空表）。 |
-| `status` | `int` | NULL | — | — | OGB 計費/驗證狀態代碼（`int`，允許 `NULL`）。附加在 OGB 閘道事件上的狀態/結果代碼（無 CHECK 限制；備份為空表，且未被 1.6 中文版伺服器 SQL 字串讀寫）。 |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB 記錄序號（`serial`，`decimal(18,0)`，`NOT NULL`）：舊版 OGB 計費日誌表中某筆記錄的數值序號。 |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB 使用者 ID 字串（`user_id`，`varchar(64)`，`NOT NULL`）：由舊版 OGB 閘道表記錄的帳號識別字串。 |
+| `time` | `datetime` | NOT NULL | — | — | 事件時間（`time`，`datetime`，`NOT NULL`）：所記錄的 OGB 登入或登出事件發生的日期與時間。 |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | 使用者 IP 位址字串（`user_ip`，`varchar(20)`，`NOT NULL`）：為舊版 OGB 閘道事件記錄的 client IP 文字。 |
+| `status` | `int` | NULL | — | — | OGB 狀態代碼（`status`，`int`）：為舊版 OGB 登入或登出閘道事件記錄的可空整數狀態／結果代碼。 |
 
-## 被二進位引用但不在備份中的表
+## 被查詢引用但不在 `db/heatsvr_2014.bak` 中的表
 
-`LobbySvr.exe` 中存有針對 `medalbase` 的查詢，但這張表不存在於四個已還原的 2014 資料庫中。下方欄位來自 `LobbySvr.exe` 的 SQL 字串（`Type` 為推定，可否為 `NULL`/`Key`/`Default` 無法得知）：
+勳章定義查詢會查詢 `medalbase`（`SELECT nMedalID, chMedalName, nType, nKind, nClass FROM medalbase`），但 `medalbase` 不在 `db/heatsvr_2014.bak` 中。欄位名稱取自該 SQL 欄位清單；下方型別標註 `(inferred)`／`(unknown)`，`Null` 標示為 `unknown`／`未知`，因為沒有該表的結構中繼資料。
 
 ### medalbase
 
-**被 `LobbySvr.exe` 查詢、但不存在於 `db/heatsvr_2014.bak` 中**的勳章定義表。`LobbySvr.exe` 的函式 `FUN_00431c52` 會執行 `SELECT nMedalID, chMedalName, nType, nKind, nClass FROM medalbase`（字串位於 `0x473b38`）。但在 4 個已還原資料庫的使用者表中都找不到 `medalbase`，因此欄位型別/預設值無法由備份證實——下方欄位清單來自二進位 SQL 字串（型別標註為推定）。
+**被勳章定義查詢引用，但不在 `db/heatsvr_2014.bak` 內**的勳章定義目錄表。欄位名稱取自查詢清單 `SELECT nMedalID, chMedalName, nType, nKind, nClass FROM medalbase`；由於表不在 `db/*_2014.bak` 中，確切欄位長度、預設值與限制無法從資料庫中繼資料確認（下方型別標示為推定值）。
 
-- 2014 `CharMedal` 資料中，所有角色的格 `00` 全為 `0`、格 `01`–`09` 全為 `-1`，且 `AddMedalFirstDay` 也不會寫入勳章。要實際發放勳章的部署需要另外補建 `medalbase`。
+- 使用勳章定義的部署需要在 `heatsvr` 中自行建立 `medalbase`；預存程序 `AddMedalFirstDay` 只寫入獎勵計數相關列，不會產生勳章定義。
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nMedalID` | `int (inferred)` | 未知 | — | — | 勳章定義 ID（`nMedalID`）。被 `CharMedal.nMedalID00`..`nMedalID09` 參照（2014 備份中勳章格 00 全為 `0`、01–09 為 `-1`）。欄位名稱來自 `LobbySvr.exe` SQL 字串 `SELECT ... FROM medalbase`；2014 `heatsvr` 備份中無此表，無法從備份觀測實際型別與資料值。 |
-| `chMedalName` | `nvarchar/varchar (unknown)` | 未知 | — | — | 勳章顯示名稱（`chMedalName`）。由 `LobbySvr.exe` 查詢選取。2014 備份中無 `medalbase` 表——字串長度/型別無法從 SQL 字串得知。 |
-| `nType` | `int (inferred)` | 未知 | — | — | 勳章分類/類型代碼（`nType`）。屬於 `medalbase` SELECT 欄位之一；二進位 SQL 字串未寫死其數值，且備份中無表可觀測。 |
-| `nKind` | `int (inferred)` | 未知 | — | — | 勳章子類型代碼（`nKind`）。屬於 `medalbase` SELECT 欄位之一；因表缺失無法確認數值枚舉。 |
-| `nClass` | `int (inferred)` | 未知 | — | — | 勳章等級/職業分組代碼（`nClass`）。屬於 `medalbase` SELECT 欄位之一；因表缺失無法確認數值枚舉。 |
+| `nMedalID` | `int (inferred)` | 未知 | — | — | 勳章定義 ID（`nMedalID`，`int`——推定）：被 `CharMedal.nMedalID00`–`nMedalID09` 欄位參照的勳章識別碼。欄位名稱來自勳章查詢的欄位清單；因表不存在於 `db/*_2014.bak` 集合中，型別為推定。 |
+| `chMedalName` | `nvarchar/varchar (unknown)` | 未知 | — | — | 勳章顯示名稱（`chMedalName`，字串型別——長度未知）：勳章定義的名稱標題。欄位名稱取自勳章查詢的 `SELECT` 清單；因無表結構中繼資料，無法確認確切長度與型別。 |
+| `nType` | `int (inferred)` | 未知 | — | — | 勳章類型分類代碼（`nType`，`int`——推定）：勳章定義的類型分類欄位（來自勳章查詢欄位清單）。SQL 中無 CHECK 限制定義其確切枚舉值。 |
+| `nKind` | `int (inferred)` | 未知 | — | — | 勳章子類型代碼（`nKind`，`int`——推定）：勳章類型底下的子類別代碼（來自勳章查詢欄位清單）。 |
+| `nClass` | `int (inferred)` | 未知 | — | — | 勳章等級／群組代碼（`nClass`，`int`——推定）：勳章定義的階級或分組代碼欄位（來自勳章查詢欄位清單）。 |

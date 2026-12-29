@@ -1,224 +1,214 @@
 ---
 title: "資料庫總覽"
-description: "四個 SQL Server 資料庫總覽、DSN 連線對照與共通約定"
+description: "資料庫總覽"
 ---
 
 <Callout type="warn" title="版本說明">
 
-本節內容以 2004 年外洩的 1.6 伺服器端版本為準（1.6-based 分析）。欄位定義與資料內容來自將 1.6 部署的 SQL Server 2014 備份（`db/*_2014.bak`）還原後匯出的 schema，並以 REA 對照 1.6 伺服器端二進位檔驗證。1.9 從未有公開外洩的伺服器端版本，因此本文件不涵蓋 1.9 的資料庫細節。
+本節以 **1.6 版為分析基礎**（源自 2004 年伺服器版本）記錄其 SQL Server 資料庫。資料表與預存程序定義來自將 `db/authsvr_2014.bak`、`db/heatsvr_2014.bak`、`db/heatsvrlog_2014.bak` 與 `db/upgradesvr_2014.bak`（SQL Server 2014 備份，內部版本 `782`）還原後匯出的結構中繼資料與 DDL。欄位可能值說明取自預存程序 SQL 主體、Schema 預設限制、延伸屬性與領域代碼值。**本文件刻意不包含即時資料內容或備份資料列數統計。** 1.9 從未有公開外流的伺服器端，因此不涵蓋 1.9 的資料庫細節。
 
 </Callout>
 
-HEAT Project 伺服器端透過 ODBC（`ODBC32.dll`，外層包裝為 `libdb40.dll`）將資料儲存到四個 **Microsoft SQL Server** 資料庫。四個資料庫中**沒有任何外部鍵（Foreign Key）**、**沒有任何 `CHECK` 條件限制**，也**沒有使用者自訂的 view、trigger 或 function**——資料表之間的關聯與生命週期規則全部由應用程式（`LobbySvr.exe`、`AuthSvr.exe` 等）與 **60 個遊戲預存程序**處理。
+遊戲後端使用四個 **Microsoft SQL Server** 資料庫。在這四個已還原的資料庫中，結構中繼資料包含 **49 張遊戲使用者資料表**（每庫另有一張微軟 IDE 工具用的 `dtproperties` 系統記錄表）、**60 個遊戲預存程序**（另有標準的微軟 `dt_*` Visual Database Tools 程序，本文件一律省略）、**0 個外部鍵（FK）**、**0 個 `CHECK` 限制**，以及**沒有使用者自訂的檢視、觸發程序或函式**。
 
-**本參考文件的資料來源與驗證方式：**
-- **精確結構（型別、長度、可否為 NULL、預設值、`IDENTITY`、主鍵、索引）：** 將 `db/` 下的 `authsvr_2014.bak`、`heatsvr_2014.bak`、`heatsvrlog_2014.bak`、`upgradesvr_2014.bak`（SQL Server 2014 備份，內部版本 `782`）還原至 SQL Server 2019，用 `mssql-scripter` 匯出完整 DDL，並以 `sys.tables` / `sys.columns` / `sys.types` / `sys.default_constraints` / `sys.indexes` 目錄檢視交叉核對。
-- **可能值與意義：** 來自預存程序本體（`OBJECT_DEFINITION`）、備份中實際資料的值分佈統計、1.6 伺服器二進位檔（透過 REA 分析 `LobbySvr.exe`、`AuthSvr.exe`、`UpgradeSvr.exe`、`LMSvr.exe`）內的 inline SQL 字串與反編譯程式碼、`DoobicServer` 分析結果，以及 client `cshell.dll` 內的技能資料表字串。
-- **完整性：** 上述四個備份中的每一張使用者資料表都在下方完整列出**所有欄位**。在 1.6 二進位 SQL 或預存程序中被引用、但**不存在**於 2014 備份中的表（`medalbase`、`delfileversion`、`AuthSvr.em_tran`），也在明確標示的子章節中列出已知欄位並註明定義來源。
+**本結構文件的建構方式：**
+- **精確的欄位結構（型別、長度、精度、是否可為 NULL、`DEFAULT` 預設限制、`IDENTITY`、主鍵、索引、資料庫與欄位 collation）：** 直接讀自還原後資料庫的系統目錄檢視（`sys.tables`、`sys.columns`、`sys.types`、`sys.default_constraints`、`sys.indexes`、`sys.index_columns`、`sys.databases`），並以 `mssql-scripter` 匯出完整 DDL 交叉核對。
+- **欄位可能值與含義：** 取自預存程序 SQL 主體（`sys.sql_modules` / `OBJECT_DEFINITION`）、schema `MS_Description` 延伸屬性，以及遊戲 SQL 與程式常數定義的領域枚舉值。
+- **不含即時資料：** 只記錄表的結構與欄位語意——不包含備份中的樣本列、資料列數統計或資料內容傾印。
+- **`db/*_2014.bak` 中不存在的表：** 有 3 個被預存程序或查詢引用的表名不在這 49 張使用者表內（`heatsvr` 的 `medalbase` 引用、`upgradesvr` 的 `delfileversion` 引用、`authsvr.CallDacom` 引用的 `em_tran`）。它們在各自資料庫頁面中以明確標示的小節列出已知欄位名，型別標示為**推定**，`Null` 欄顯示為 `unknown` / `未知`。
 
-## 四個資料庫一覽
+## 四個資料庫
 
-| 資料庫 | 備份檔案（`db/`） | 使用者表（遊戲） | 遊戲預存程序數 | 主要內容 |
-| --- | --- | --- | --- | --- |
-| `authsvr` | `authsvr_2014.bak`（約 4 MB） | 9（另有 `dtproperties`） | 17 | `AccountMain` 帳號、`AuthLog` 在線工作階段、`AuthLogOut` 工作階段封存，以及匯入暫存與韓版舊驗證表 |
-| `heatsvr` | `heatsvr_2014.bak`（約 17 MB） | 29（另有 `dtproperties`） | 36 | `CharMain` 角色、`NewCharInven` 物品、`CharSkill`、`CharMedal`、`CharFriend`、`ClanMain`、排行榜、商店物品、掉落規則、`AuthLog` 在線狀態與舊計費表 |
-| `heatsvrlog` | `heatsvrlog_2014.bak`（約 47 MB） | 7（另有 `dtproperties`） | 7 | `GameLog`、`GameRoomLog`、`CheatCharLog`、`SelItemLog`、`ClanGameLog`、`GenItemLog`、`TradeItemLog` 稽核日誌 |
-| `upgradesvr` | `upgradesvr_2014.bak`（約 3 MB） | 4（另有 `dtproperties`） | 0 | `FileFtp` patch 下載點、`FileVerIndex` 版本索引、`FileVersion` 更新清單與 `Test` 表 |
+| 資料庫 | 來源備份檔（`db/`） | 預設 Collation | 使用者資料表（遊戲用） | 遊戲預存程序 | 主要內容 |
+| --- | --- | --- | --- | --- | --- |
+| `authsvr` | `authsvr_2014.bak` | `Korean_Wansung_CI_AS` | 9 | 17 | `AccountMain` 帳號、`AuthLog` 登入工作階段、`AuthLogOut` 工作階段封存、匯入暫存表 `Temp` 與韓版舊驗證表（`Game_Temp`、`Login`、`OGB_*`） |
+| `heatsvr` | `heatsvr_2014.bak` | `Korean_Wansung_CI_AS` | 29 | 36 | `CharMain` 角色、`NewCharInven` 物品欄、`CharSkill`、`CharMedal`、`CharFriend`、`ClanMain`、排行榜、`ItemBase`、掉落／獎勵表、在線狀態表 `AuthLog`、憑證表與舊版表 |
+| `heatsvrlog` | `heatsvrlog_2014.bak` | `Korean_Wansung_CI_AS` | 7 | 7 | 對局紀錄（`GameLog`）、房間開始紀錄（`GameRoomLog`）、外掛回報、商店交易、公會戰結果、隨機物品與玩家交易日誌 |
+| `upgradesvr` | `upgradesvr_2014.bak` | `Korean_Wansung_CI_AS` | 4 | 0 | `FileFtp` 下載來源清單、`FileVerIndex` 版本對應、`FileVersion` 更新檔案清單與 `Test` 測試表 |
 
-## 各服務如何連接資料庫（DSN 與資料庫對照）
+## 邏輯資料表關聯（無 FK 限制）
 
-從二進位 DSN 連線字串、`.ini` 設定檔與反編譯的 ODBC 包裝函式可以看出：未加資料庫前綴的表名或預存程序名稱會連到哪個實體資料庫，**取決於該 ODBC DSN 的預設資料庫（Default database）**：
-
-| 服務 / 二進位檔 | ODBC / DSN 連線設定（實際觀測） | 目標資料庫 | 存取說明 |
-| --- | --- | --- | --- |
-| `AuthSvr.exe` | `[AuthDB]` `Database = authsvr`（`authsvr.ini`）；`DSN=AuthSvr;UID=AuthSvr;PWD=%s`、`DSN=%s;UID=%s;PWD=%s`；`[ChnLoginDB]` `DSN = authsvr`；`[ChnCertiDB]` `DSN = HeatSvr` | `authsvr` + `heatsvr`（透過 `ChnCertiDB` DSN `HeatSvr`） | Inline SQL 操作 `AccountMain` 與 `authlog`；`EXEC HeatGame_GET_AUTH`、`HeatGame_GET_AUTH_CHN`、`GetIsDuplUser`（`authsvr`）；`EXEC HEATGAME_GET_GAMEROOM_CHN` 走 `ChnCertiDB`（`DSN = HeatSvr` → `heatsvr`，該預存程序與 `t_certificate` 都在 `heatsvr`）。 |
-| `LobbySvr.exe` | 二進位含 `DSN=HeatSvr;UID=HeatSvr;PWD=%s` 與 `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` 兩組字串；`lobbysvr.ini` 的 `[HeatDB]` `Database = heatsvr` | `heatsvr`（主資料庫）+ `heatsvrlog`（`HeatSvrLog` DSN） | 兩條不同的 DSN 連線。業務表與業務預存程序跑在 `heatsvr`；日誌預存程序（`SetGameLog`、`SetItemLogSP`、`SetCheatCharLogSP`、`SetClanGameLog`、`SetGenItemLog`、`GetIdxOfGame`）與 inline `insert into TradeItemLog` 則寫向 **`heatsvrlog`**。另外還有一些欄位結構對應 `authsvr.AuthLog` 的 `authlog` 字串（見各 `AuthLog` 表說明）。各營運變體 `LobbySvr(...).exe` 共用相同 SQL。 |
-| `LMSvr.exe` | 由 `LMsvr.ini` 的 **`[ChnLogDB]`** 讀取 `DSN`/`UID`/`PWD` 組成 `DSN=%s;UID=%s;PWD=%s`，建立單一 10 條連線的 ODBC pool | 由 `ChnLogDB` DSN 的預設資料庫決定（隨附 ini：`DSN = HeatSvr`） | `HEATGAME_LOGIN_CHN`、`HEATGAME_LOGOUT_CHN`、`ResetAuthLog`、`GetLastIdx`、`ResetLobbySvr`、`NewSetLogChar`、`NewSetAuthLogOutChar`、`CallDacom` **全部走這同一個 pool**（見下方坑點說明）。 |
-| `UpgradeSvr.exe` | 二進位含 `DSN=UpgradeSvr;UID=UpgradeSvr;PWD=...`；`upgradesvr.ini` `[DB]` `Database = upgradesvr` | `upgradesvr` | Inline `SELECT` 讀取 `fileftp`、`fileversion`、`delfileversion`、`FILEVERINDEX`（`FileVerIndex`）。`upgradesvr` 內沒有預存程序。 |
-| `LogSvr.exe` | 連結 `ODBC32.dll`；含 `DSN=HeatSvrLog;UID=HeatSvrLog;PWD=%s` 與 `DSN=HeatSvr;UID=HeatSvr;PWD=%s` 兩組字串 | `heatsvrlog`（另有 `HeatSvr` DSN 字串） | 在 TCP 20001 接收 Lobby/Game 送來的日誌並連結日誌 DSN；其字串中未發現直接的資料表 SQL 字面字串。 |
-| `ServiceManager.exe` | 管理工具自身的 DB 連線 | `authsvr` + `heatsvr` | Inline SQL 查詢 `accountmain`、`authlog`（`authsvr`）以及 `charmain`、`newcharinven`、`TodayMsg`（`heatsvr`）。 |
-| `DoobicServer.exe`、`server.dll`、`game/CShell.dll` | 無（無 ODBC / SQL 字串） | 無 | 遊戲伺服器不直接連 SQL Server，而是透過 TCP 把結果回報給 `LobbySvr.exe`（`LaunchSvr.exe` 與 `Starter.exe` 也只負責處理程序啟動監控，不操作遊戲表）。 |
-
-<Callout type="warn" title="LMSvr 的 DSN / INI 坑點（已由 LMsvr.ini 與 LMSvr.exe 驗證）">
-
-1. **Section 名稱不等於目標資料庫：** LMSvr 的連線池讀的是 `[ChnLogDB]`，但隨附 `LMsvr.ini` 把它的 `DSN` 設成 `HeatSvr`——這同時也是 `heatsvr` 常用的 DSN 名。所有 LMSvr 的 `EXEC` 都走這同一個 pool。然而 `ResetAuthLog`、`GetLastIdx`、`NewSetLogChar`、`NewSetAuthLogOutChar`、`ResetLobbySvr` 與 `CallDacom` **只存在於 `authsvr`**，而 `HEATGAME_LOGIN_CHN`/`HEATGAME_LOGOUT_CHN` 在 `authsvr` 與 `heatsvr` 都有但程式本體不同。若此 DSN 預設資料庫指向 `heatsvr`，只有 `HEATGAME_*` 找得到預存程序，其餘清理 `EXEC` 會因找不到 proc 而失敗（遊戲本身不受影響，因為 LMSvr 不是登入閘門）。若部署上該 DSN 預設指向 `authsvr`，清理程序可用，且 `HEATGAME_LOGIN_CHN` 會執行 `authsvr` 版（更新 `nLobbySvrID` 而非 `nstat`）。
-2. **INI 鍵名不一致：** `LMSvr.exe` 用 `GetPrivateProfileStringA` 讀取的鍵名是 **`DSN`**（`0x4244fc`）、**`UID`**（`0x4244ec`）與 **`PWD`**（`0x4244e8`），但隨附 `LMsvr.ini` 寫的是 **`Passwd`** 且 `UID` 留空。這會導致讀不到 `PWD` 而得到空密碼（除非修正 ini 鍵名或改用 DSN 整合驗證）。
-
-</Callout>
-
-## 邏輯關聯（由應用程式維護，無外部鍵約束）
+下圖的箭頭表示由 SQL 語句與預存程序維護的邏輯鍵關聯，**並非**資料庫外部鍵（FK）約束。
 
 <Mermaid
   chart={`
 flowchart LR
-  subgraph authsvr_DB["authsvr database"]
+  subgraph authsvr_db["authsvr"]
     AM["AccountMain (chAccountName PK)"]
-    AL["AuthLog (open when tDisconnect = 0)"]
-    ALO["AuthLogOut (closed archive)"]
+    AL["AuthLog (sessions; no PK)"]
+    ALO["AuthLogOut (closed sessions)"]
   end
 
-  subgraph heatsvr_DB["heatsvr database"]
+  subgraph heatsvr_db["heatsvr"]
     CM["CharMain (chcharname PK)"]
-    CI["NewCharInven (nitemID00..46)"]
-    CS["CharSkill"]
-    CMd["CharMedal"]
-    CF["CharFriend"]
-    CL["ClanMain (nClanID)"]
+    CI["NewCharInven (chcharname PK)"]
+    CS["CharSkill (chCharName PK)"]
+    CMd["CharMedal (chCharName PK)"]
+    CF["CharFriend (directed pairs)"]
+    CL["ClanMain (nClanID identity)"]
     IB["ItemBase (nID PK)"]
-    HS["AuthLog in heatsvr (chAccount PK, nstat)"]
+    HS["AuthLog in heatsvr (chAccount PK)"]
+    CR["CharRank / CharRankExp / CharRankKill"]
   end
 
-  subgraph heatsvrlog_DB["heatsvrlog database"]
-    GL["GameLog / GameRoomLog"]
+  subgraph heatsvrlog_db["heatsvrlog"]
+    GR["GameRoomLog (room starts)"]
+    GL["GameLog (match results)"]
     SL["SelItemLog / TradeItemLog / GenItemLog"]
     CLg["CheatCharLog / ClanGameLog"]
   end
 
   AM -->|"account name link"| CM
-  CM -->|"chcharname / chCharName"| CI
-  CM -->|"chCharName"| CS
+  AM -->|"account name link"| HS
+  AL -->|"archive via procs"| ALO
+  CM -->|"chcharname / nCharID"| CI
+  CM -->|"chCharName / nCharID"| CS
   CM -->|"chCharName"| CMd
-  CM -->|"owner name / friend name"| CF
-  CL -->|"nClanID (1 / 0 / 2 stat)"| CM
-  IB -->|"nID stored in nitemIDxx"| CI
-  AL -->|"NewSetAuthLogOutChar / ResetAuthLog"| ALO
-  LS["LobbySvr.exe via HeatSvrLog DSN"] -->|"SetGameLog / GetIdxOfGame"| GL
-  LS -->|"SetItemLogSP / inline TradeItemLog"| SL
-  LS -->|"SetCheatCharLogSP / SetClanGameLog"| CLg
+  CM -->|"owner and friend names"| CF
+  CL -->|"nClanID and nClanStat"| CM
+  IB -->|"nID in item slots"| CI
+  CM -->|"copied by CharRankDay"| CR
+  GR -->|"shared nRoomID"| GL
+  IB -->|"nItemID"| SL
+  CM -->|"chCharName / nCharID"| GL
 `}
 />
 
-## 共通約定與坑點（查表前必讀）
+## 結構與數值約定
 
-- **哨兵值（Sentinel values）：**
-  - `-1` 是整數 ID / 格位欄位通用的「空／未設定／無」值（`nitemIDxx`、`nSkillIDxx`、`nMedalIDxx`、`nHotKeyIDx`、`nPassiveIDx`、`nClanID`、房間的 `nLimitLevel` 等）。`NewCharInven.nitemID22` 中另有 266 筆出現 `-255` 特殊標記。
-  - **`datetime` / `smalldatetime` 的 `DEFAULT (0)` 代表 `1900-01-01 00:00:00`**（SQL Server datetime 原點第 0 天），**不是** `NULL` 也不是 1970-01-01。程式把它當作「未設定」標記：`tDisconnect = 0` = 工作階段仍在線、`tDelete = 0` = 未軟刪除、`AuthLogOut.tConnect = 0` = 從未填入登入時間。
-  - 字串預設值常見 `'none'` 或 `'noname'`（`N'none'`、`'noname'`）而非 `NULL`；許多欄位是 `NOT NULL DEFAULT (...)`，當 INSERT 語句省略該欄時由 SQL Server 自動補上預設值。
-- **複合主鍵（Composite primary keys）：** 有 10 張以上的表把大量欄位（甚至含 `idx` 自動遞增欄與帶預設值的狀態欄）一起放進主鍵（例如 `ClanGameLog` 15 個欄位全部在 PK 裡）。下方 `Key` 欄標示的 `PK` 代表 **schema 中實際宣告的主鍵成員**（來自 `sys.index_columns` 的 `is_primary_key = 1`），不一定是程式邏輯上的單欄業務鍵；各表摘要會說明程式實際使用的鍵。
-- **`heatsvr` 混用欄位排序規則（Collation）：** 四個資料庫的預設 Collation 都是 `Korean_Wansung_CI_AS`，多數字串欄也沿用；但有 5 個字串欄是在中文字元排序規則下建立或修改的（在各欄位行內特別標註）：
-  - `CharMain.chcharname` — `Chinese_PRC_Stroke_CI_AS`
-  - `CharMain.chaccount` — `Chinese_Taiwan_Stroke_CI_AS`
-  - `CharMainLog.chcharname` — `Chinese_Taiwan_Stroke_CI_AS`
-  - `CharMainLog.chaccount` — `Chinese_Taiwan_Stroke_CI_AS`
-  - `CharMedal.chCharName` — `Chinese_PRC_CI_AS`
-  在 SQL Server 中，用 `=` 直接 JOIN 兩個 **Collation 不同**的 `varchar`/`nvarchar` 欄會報 **468 錯誤**（`Cannot resolve the collation conflict...`）——在還原資料上測試 JOIN 時實際遇到此錯誤。手動寫跨表 JOIN 時請加上 `ON a.col = b.col COLLATE DATABASE_DEFAULT`（或指定一致的 `COLLATE`）。遊戲預存程序幾乎不做跨表字串 JOIN，多由 LobbySvr 在記憶體中比對。
-- **識別子不分大小寫：** SQL Server 排序規則為 `CI`（不分大小寫），所以 `charmain` 等同 `CharMain`、`UpdateCharSKill` 等同 `UpdateCharSkill`。下方表格保留 schema 中記錄的原始大小寫。
-- **字串內含字面 Tab 字元：** `ItemBase.chitemName`（全部 68 筆）與 `ChannelBase.chChannelName`（全部 20 筆）的值前後包著**實際的 Tab（`\t`）字元**，例如 `\tM4F1\t`、`\t無限頻道\t`。顯示或比對時建議先去除 Tab。
-- **`nvarchar`（Unicode）與 `varchar`（ANSI）混用：** 角色名、訊息等多為 `nvarchar` 並搭配 `N'%s'` 查詢；密碼、IP、FTP 欄位與物品代碼則用 `varchar`。部分封存欄更窄（如 `CharSkillLog.chCharName` 為 `varchar(24)`），過長的角色名封存時可能被截斷。
-- **無 binary `EXEC` 字串的維護預存程序：** 多個每日/每週維護或排行重算預存程序（`CharRankDay`、`DayCharRankExpKill`、`DeleteCharWeekly`、`ClanDayReset`、`RollbackClan` 等）在任何隨附 `.exe` 中都找不到 `EXEC` 字串——它們設計上是由外部 SQL Server Agent 排程作業、管理腳本或營運人員手動下 SQL 執行的。
-- **已省略 IDE 中繼資料物件：** 每個備份都還有 1 張 `dtproperties` 表與 31 個 `dt_*` 預存程序（如 `dt_adduserobject`、`dt_checkoutobject`、`dt_verstamp006` 等，四個資料庫合計 124 個 `dt_*` 程序）。這些是 Microsoft Visual Database Tools / SQL Server Enterprise Manager 的設計階段原始檔控制（source-control）中繼資料，不是遊戲 schema，故不計入上方遊戲表/預存程序數量也不逐一列出。
-- **明碼密碼與 SQL injection 風險：** `AccountMain.chPassword`、`FileFtp.chFtpUserPW`、`gmacc.accpass`（以及 `.ini` 內的 DB 密碼）都是明碼儲存，且 `FileFtp` 帳密會直接傳給 client。所有 inline SQL 與 `EXEC` 字串都用 `%s`/`%d` 字串格式化拼接（Unicode 用 `N'%s'`），未參數化，存在舊式 SQL injection 風險。備份中的真實密碼、電話號碼與個人電子郵件等敏感資料刻意**不**在此重製列出。
+- **主鍵與 `IDENTITY` 的區別：** `IDENTITY(1,1)` 欄位會在 `Type` 標示 `IDENTITY(1,1)` 後綴；`Key`（`PK`）**只在**該欄位屬於已宣告主鍵限制時標示。部分資料表（`authsvr.AuthLog`、`heatsvrlog.TradeItemLog`、OGB 系列表、`Game_Temp`、`Login`）雖有 `IDENTITY` 或類序號欄卻**沒有主鍵限制**——而有些稽核表則有多欄組成的寬複合主鍵。
+- **Nullability 與預設值：** `Null` 直接取自 `sys.columns.is_nullable`（`NULL` / `NOT NULL`；合成推定表顯示 `unknown` / `未知`）。`Default` 取自 `sys.default_constraints`；顯示 `—` 代表沒有宣告預設限制（省略該欄插入時，若允許 NULL 則插入 `NULL`）。SQL Server 為預設值加的外層括號（如 `((-1))`）在 `Default` 欄中為易讀已去除，字面內容（`-1`、`'0'`、`N'none'`、`0`）保持原樣。
+- **常見哨兵值（Sentinel）：**
+  - `-1`：代表數值 ID 或格位欄為「空／未設定」（例如 `nClanID`、`nItemID`、物品／技能／勳章格位）。
+  - `0` 用於 `datetime` / `smalldatetime`：對應 SQL Server 零日期 **`1900-01-01 00:00:00`**，作為「未設定時間」的哨兵值（典型例子：`AuthLog.tDisconnect = 0` 代表尚未登出、`CharMain.tDelete` 預設值）。
+- **字元 Collation（排序規則）：** 各資料庫的預設 collation 列於上方總覽表。`heatsvr` 中有 5 個字串欄位設定了**與 `heatsvr` 預設不同的欄位層級 collation**：`CharMain.chcharname`（`Chinese_PRC_Stroke_CI_AS`）、`CharMain.chaccount`（`Chinese_Taiwan_Stroke_CI_AS`）、`CharMainLog.chcharname`（`Chinese_Taiwan_Stroke_CI_AS`）、`CharMainLog.chaccount`（`Chinese_Taiwan_Stroke_CI_AS`）與 `CharMedal.chCharName`（`Chinese_PRC_CI_AS`）。這些欄位在下方欄位表中也會個別標註——若把不同 collation 的欄位互相 `JOIN` 或 `=` 比對而未指定 `COLLATE`，SQL Server 會拋出 collation 衝突錯誤。
+- **Unicode 與 ANSI 字串：** `nvarchar(n)` / `ntext` 儲存 Unicode 字元（`nvarchar(n)` 最多 `n` 個字元），`varchar(n)` / `char(n)` 儲存 ANSI 字元（例如 `AccountMain.chAccountName` 是 `nvarchar(12)`，`chPassword` 卻是 `varchar(12)`）。`nvarchar` 的預設值以 `N'...'` 前綴表示。
+- **跨資料庫字串比對：** 當預存程序跨資料庫引用字串欄（例如 `heatsvrlog` 的程序讀取 `heatsvr.dbo.charmain`）且兩庫預設 collation 不同時，在字串比對加上明確的 `COLLATE` 可避免 collation 衝突。
+- **需要外部以 SQL 呼叫的預存程序：** 維護與重建類程序（`CharRankDay`、`DayCharRankExpKill`、`ClanDayReset`、`DeleteCharWeekly`、`RollbackClan`、`idxreset`、`T3_Test`）**不會**被其他預存程序呼叫，必須由 SQL 腳本、維護工具或 SQL Server Agent 排程工作以 `EXEC` 明確執行。
 
-## 分頁導覽
+## 本節頁面
 
-每個子頁涵蓋一組相關資料表（或預存程序）。每頁右側的目錄（Table of contents）都能直接跳到指定表名或程序分類。
+以下各頁依主題收錄相關資料表與完整的欄位定義。
 
-| 頁面 | 涵蓋內容 |
+| 頁面 | 內容 |
 | --- | --- |
-
-| [`authsvr 資料表`](/zh/database/authsvr) | `authsvr` 帳號資料庫：帳號、工作階段、暫存與舊韓式驗證表，以及缺失的 em_tran |
-| [`heatsvr — 角色與技能`](/zh/database/heatsvr-characters) | `heatsvr` 角色主檔、物品欄、技能、勳章與變更記錄 |
-| [`heatsvr — 公會、好友與排行`](/zh/database/heatsvr-social-ranking) | `heatsvr` 好友、公會、頻道、排行榜與首日名次紀錄 |
-| [`heatsvr — 商店、大廳與其他`](/zh/database/heatsvr-items-lobby) | `heatsvr` 商店物品、掉落規則、公告、在線狀態、舊計費表與缺失的 medalbase |
-| [`heatsvr — 刪除封存表`](/zh/database/heatsvr-archives) | `heatsvr` 已刪除角色的封存表（`Char*Log`）與每週清除流程 |
-| [`heatsvrlog 資料表`](/zh/database/heatsvrlog) | `heatsvrlog` 日誌資料庫：對局、房間、物品、外掛與公會日誌 |
-| [`upgradesvr 資料表`](/zh/database/upgradesvr) | `upgradesvr` 更新資料庫：FTP 下載點、版本索引、檔案清單與 delfileversion |
-| [`預存程序`](/zh/database/stored-procedures) | 全部 60 個遊戲預存程序：參數型別、呼叫端與回傳值說明 |
+| [`authsvr 資料表`](/zh/database/authsvr) | `authsvr` 資料庫：帳號表、工作階段表、舊版驗證表與 `em_tran` 欄位說明。 |
+| [`heatsvr — 角色與技能`](/zh/database/heatsvr-characters) | `heatsvr` 的 CharMain、NewCharInven（47 個物品欄）、CharSkill、CharMedal 與變更紀錄表。 |
+| [`heatsvr — 公會、好友與排行`](/zh/database/heatsvr-social-ranking) | `heatsvr` 的 CharFriend、ClanMain、ClanJoinWaitCharList、ChannelBase 與各排行榜表。 |
+| [`heatsvr — 商店、大廳與其他`](/zh/database/heatsvr-items-lobby) | `heatsvr` 的 ItemBase、掉落與獎勵規則表、TodayMsg、AuthLog、gmacc、舊版表與 medalbase 欄位說明。 |
+| [`heatsvr — 刪除封存表`](/zh/database/heatsvr-archives) | `heatsvr` 的 CharMainLog、CharInvenLog、CharSkillLog 與 CharMedalLog 封存資料表。 |
+| [`heatsvrlog 資料表`](/zh/database/heatsvrlog) | `heatsvrlog` 日誌資料庫：全部 7 張表的完整欄位型別與可能值說明。 |
+| [`upgradesvr 資料表`](/zh/database/upgradesvr) | `upgradesvr` 資料庫：FileFtp、FileVerIndex、FileVersion、Test 與 delfileversion。 |
+| [`預存程序`](/zh/database/stored-procedures) | 全部 60 個使用者預存程序：精確參數型別、SQL 行為與回傳值說明。 |
 
 ## 全部資料表索引
 
-以下列出 2014 備份中的每一張遊戲資料表（另標記 *absent* 者是二進位有引用但備份缺失的表），可直接點擊跳到完整欄位定義。
+`db/*_2014.bak` 中定義的全部 49 張遊戲使用者資料表，連結到各自的完整欄位定義。欄位數取自結構中繼資料；本文件不顯示資料列數。
 
-### authsvr — `authsvr`
+### `authsvr` — `authsvr`
 
-| 資料表 | 連結 | 欄位數 | 備份列數 | 簡述 |
-| --- | --- | --- | --- | --- |
-| `authsvr.AccountMain` | [AccountMain](/zh/database/authsvr#accountmain) | 6 | 10,447 | 帳號主檔表。 |
-| `authsvr.AuthLog` | [AuthLog](/zh/database/authsvr#authlog) | 10 | 0 | 作用中登入工作階段 / 登入稽核表（`authsvr` 資料庫）。 |
-| `authsvr.AuthLogOut` | [AuthLogOut](/zh/database/authsvr#authlogout) | 10 | 191 | 已登出／封存的登入工作階段稽核表。 |
-| `authsvr.Temp` | [Temp](/zh/database/authsvr#temp) | 5 | 0 | 帳號匯入暫存表。 |
-| `authsvr.Game_Temp` | [Game_Temp](/zh/database/authsvr#game_temp) | 3 | 4,000 | 舊版遊戲登入暫存表。 |
-| `authsvr.Login` | [Login](/zh/database/authsvr#login) | 7 | 0 | 韓版舊帳號驗證表。 |
-| `authsvr.OGB_TB_LOGIN_LOG` | [OGB_TB_LOGIN_LOG](/zh/database/authsvr#ogb_tb_login_log) | 5 | 0 | 韓版舊 OGB 計費/閘道登入日誌表（無主鍵）。 |
-| `authsvr.OGB_TB_LOGIN_LOGOUT_LOG` | [OGB_TB_LOGIN_LOGOUT_LOG](/zh/database/authsvr#ogb_tb_login_logout_log) | 5 | 0 | 韓版舊 OGB 登入與登出合併日誌表（無主鍵）。 |
-| `authsvr.OGB_TB_LOGOUT_LOG` | [OGB_TB_LOGOUT_LOG](/zh/database/authsvr#ogb_tb_logout_log) | 5 | 0 | 韓版舊 OGB 單獨登出日誌表（無主鍵）。 |
+[前往頁面](/zh/database/authsvr)
 
-### heatsvr — `heatsvr-characters`
+| 資料表 | 連結 | 欄位數 | 簡述 |
+| --- | --- | --- | --- |
+| `authsvr.AccountMain` | [AccountMain](/zh/database/authsvr#accountmain) | 6 | 帳號主表。 |
+| `authsvr.AuthLog` | [AuthLog](/zh/database/authsvr#authlog) | 10 | `authsvr` 資料庫中的登入工作階段／登入稽核表。 |
+| `authsvr.AuthLogOut` | [AuthLogOut](/zh/database/authsvr#authlogout) | 10 | 已關閉／已封存的登入工作階段稽核表。 |
+| `authsvr.Temp` | [Temp](/zh/database/authsvr#temp) | 5 | 帳號匯入暫存表。 |
+| `authsvr.Game_Temp` | [Game_Temp](/zh/database/authsvr#game_temp) | 3 | 舊版登入暫存表，包含登入名稱與密碼欄（`LoginID`、`Password` 皆為 `nvarchar(255)`）。 |
+| `authsvr.Login` | [Login](/zh/database/authsvr#login) | 7 | 舊版韓服帳號驗證表。 |
+| `authsvr.OGB_TB_LOGIN_LOG` | [OGB_TB_LOGIN_LOG](/zh/database/authsvr#ogb_tb_login_log) | 5 | 舊版韓服 OGB 計費／閘道登入日誌表（無主鍵）。 |
+| `authsvr.OGB_TB_LOGIN_LOGOUT_LOG` | [OGB_TB_LOGIN_LOGOUT_LOG](/zh/database/authsvr#ogb_tb_login_logout_log) | 5 | 舊版韓服 OGB 登入與登出合併日誌表（無主鍵）。 |
+| `authsvr.OGB_TB_LOGOUT_LOG` | [OGB_TB_LOGOUT_LOG](/zh/database/authsvr#ogb_tb_logout_log) | 5 | 舊版韓服 OGB 登出日誌表（無主鍵）。 |
 
-| 資料表 | 連結 | 欄位數 | 備份列數 | 簡述 |
-| --- | --- | --- | --- | --- |
-| `heatsvr.CharMain` | [CharMain](/zh/database/heatsvr-characters#charmain) | 46 | 6,365 | 核心角色主檔表。 |
-| `heatsvr.NewCharInven` | [NewCharInven](/zh/database/heatsvr-characters#newcharinven) | 50 | 6,365 | 每角色固定欄位的物品欄表。 |
-| `heatsvr.CharSkill` | [CharSkill](/zh/database/heatsvr-characters#charskill) | 34 | 6,365 | 每角色技能、快速鍵與被動技能配置表。 |
-| `heatsvr.CharMedal` | [CharMedal](/zh/database/heatsvr-characters#charmedal) | 13 | 6,365 | 每角色勳章表。 |
-| `heatsvr.ChangeCharNameLog` | [ChangeCharNameLog](/zh/database/heatsvr-characters#changecharnamelog) | 6 | 0 | 角色改名稽核日誌。 |
-| `heatsvr.ChangeCharStatLog` | [ChangeCharStatLog](/zh/database/heatsvr-characters#changecharstatlog) | 5 | 781 | `CharMain.nStat` 變更稽核日誌（備份所有列的 `nStat` 均為 `1`）。 |
+### `heatsvr` — `heatsvr-characters`
 
-### heatsvr — `heatsvr-social-ranking`
+[前往頁面](/zh/database/heatsvr-characters)
 
-| 資料表 | 連結 | 欄位數 | 備份列數 | 簡述 |
-| --- | --- | --- | --- | --- |
-| `heatsvr.CharFriend` | [CharFriend](/zh/database/heatsvr-social-ranking#charfriend) | 7 | 3,310 | 有向好友關係表。 |
-| `heatsvr.ClanMain` | [ClanMain](/zh/database/heatsvr-social-ranking#clanmain) | 16 | 32 | 公會主檔表。 |
-| `heatsvr.ClanJoinWaitCharList` | [ClanJoinWaitCharList](/zh/database/heatsvr-social-ranking#clanjoinwaitcharlist) | 5 | 90 | 等待公會核准加入的申請佇列。 |
-| `heatsvr.ChannelBase` | [ChannelBase](/zh/database/heatsvr-social-ranking#channelbase) | 6 | 20 | 大廳頻道目錄表。 |
-| `heatsvr.CharRank` | [CharRank](/zh/database/heatsvr-social-ranking#charrank) | 41 | 6,365 | 綜合排行榜快照表（`CharRankDay` 會把 `CharMain` 全部列 `TRUNCATE` 後整批 `INSERT` 進來，因此備份筆數與 `CharMain` 一致）。 |
-| `heatsvr.CharRankExp` | [CharRankExp](/zh/database/heatsvr-social-ranking#charrankexp) | 42 | 6,148 | 依經驗值排名的角色排行榜表（比 `CharRank` 少，因 `CharRankDay` 只插入 `nStat = 0 AND nExp <> 0` 的列）。 |
-| `heatsvr.CharRankKill` | [CharRankKill](/zh/database/heatsvr-social-ranking#charrankkill) | 42 | 6,148 | 依擊殺數排名的角色排行榜表。 |
-| `heatsvr.RankFirstDayCount` | [RankFirstDayCount](/zh/database/heatsvr-social-ranking#rankfirstdaycount) | 5 | 0 | 按 `(nType, nNation)` 分組記錄「首日/第一」保持者與連續次數的表。 |
+| 資料表 | 連結 | 欄位數 | 簡述 |
+| --- | --- | --- | --- |
+| `heatsvr.CharMain` | [CharMain](/zh/database/heatsvr-characters#charmain) | 46 | 核心角色主表。 |
+| `heatsvr.NewCharInven` | [NewCharInven](/zh/database/heatsvr-characters#newcharinven) | 50 | 角色固定欄位物品欄表。 |
+| `heatsvr.CharSkill` | [CharSkill](/zh/database/heatsvr-characters#charskill) | 34 | 角色技能、快速鍵與被動技能配置表。 |
+| `heatsvr.CharMedal` | [CharMedal](/zh/database/heatsvr-characters#charmedal) | 13 | 角色勳章清單表。 |
+| `heatsvr.ChangeCharNameLog` | [ChangeCharNameLog](/zh/database/heatsvr-characters#changecharnamelog) | 6 | 角色改名稽核日誌。 |
+| `heatsvr.ChangeCharStatLog` | [ChangeCharStatLog](/zh/database/heatsvr-characters#changecharstatlog) | 5 | `CharMain.nStat` 變更稽核日誌。 |
 
-### heatsvr — `heatsvr-items-lobby`
+### `heatsvr` — `heatsvr-social-ranking`
 
-| 資料表 | 連結 | 欄位數 | 備份列數 | 簡述 |
-| --- | --- | --- | --- | --- |
-| `heatsvr.ItemBase` | [ItemBase](/zh/database/heatsvr-items-lobby#itembase) | 9 | 68 | 商店物品目錄表。 |
-| `heatsvr.GenMapItem` | [GenMapItem](/zh/database/heatsvr-items-lobby#genmapitem) | 9 | 154 | 各地圖隨機物品掉落規則表（備份中 `14` 張地圖 × 每張 `11` 條規則）。 |
-| `heatsvr.GenLevelItem` | [GenLevelItem](/zh/database/heatsvr-items-lobby#genlevelitem) | 4 | 19 | 各等級群組物品獎勵機率表（備份中分屬 `0`–`3` 共 4 個 `nLevel` 群組）。 |
-| `heatsvr.TodayMsg` | [TodayMsg](/zh/database/heatsvr-items-lobby#todaymsg) | 2 | 1 | 每日公告/橫幅訊息堆疊表。 |
-| `heatsvr.gmacc` | [gmacc](/zh/database/heatsvr-items-lobby#gmacc) | 4 | 2 | GM（遊戲管理員）帳號表。 |
-| `heatsvr.AuthLog` | [AuthLog](/zh/database/heatsvr-items-lobby#authlog) | 7 | 5,833 | `heatsvr` 內的在線帳號狀態表（與 `authsvr.AuthLog` 結構不同）。 |
-| `heatsvr.t_certificate` | [t_certificate](/zh/database/heatsvr-items-lobby#t_certificate) | 4 | 588 | 付費/憑證使用者狀態表。 |
-| `heatsvr.T_REJECT_QUEUE` | [T_REJECT_QUEUE](/zh/database/heatsvr-items-lobby#t_reject_queue) | 3 | 0 | 被拒絕使用者佇列表。 |
-| `heatsvr.OGB_TB_LOGIN_LOG` | [OGB_TB_LOGIN_LOG](/zh/database/heatsvr-items-lobby#ogb_tb_login_log) | 5 | 0 | `heatsvr` 中的韓版舊 OGB 登入日誌表（無主鍵）。 |
-| `heatsvr.OGB_TB_LOGIN_LOGOUT_LOG` | [OGB_TB_LOGIN_LOGOUT_LOG](/zh/database/heatsvr-items-lobby#ogb_tb_login_logout_log) | 5 | 0 | `heatsvr` 中的韓版舊 OGB 登入與登出日誌表（無主鍵）。 |
-| `heatsvr.OGB_TB_LOGOUT_LOG` | [OGB_TB_LOGOUT_LOG](/zh/database/heatsvr-items-lobby#ogb_tb_logout_log) | 5 | 0 | `heatsvr` 中的韓版舊 OGB 登出日誌表（無主鍵）。 |
+[前往頁面](/zh/database/heatsvr-social-ranking)
 
-### heatsvr — `heatsvr-archives`
+| 資料表 | 連結 | 欄位數 | 簡述 |
+| --- | --- | --- | --- |
+| `heatsvr.CharFriend` | [CharFriend](/zh/database/heatsvr-social-ranking#charfriend) | 7 | 有向好友關係表。 |
+| `heatsvr.ClanMain` | [ClanMain](/zh/database/heatsvr-social-ranking#clanmain) | 16 | 公會主表。 |
+| `heatsvr.ClanJoinWaitCharList` | [ClanJoinWaitCharList](/zh/database/heatsvr-social-ranking#clanjoinwaitcharlist) | 5 | 等待公會加入核准的申請佇列表，與申請者角色的 `CharMain.nClanStat = 2` 狀態相對應。 |
+| `heatsvr.ChannelBase` | [ChannelBase](/zh/database/heatsvr-social-ranking#channelbase) | 6 | 大廳頻道目錄表，定義提供給 client 的戰鬥頻道清單（查詢範例：`SELECT top 20 chChannelName, nType, nKind, nLvl, nResv FROM channelBase order by idx`）。 |
+| `heatsvr.CharRank` | [CharRank](/zh/database/heatsvr-social-ranking#charrank) | 41 | 綜合排行快照來源表。 |
+| `heatsvr.CharRankExp` | [CharRankExp](/zh/database/heatsvr-social-ranking#charrankexp) | 42 | 依經驗值排序的角色排行表。 |
+| `heatsvr.CharRankKill` | [CharRankKill](/zh/database/heatsvr-social-ranking#charrankkill) | 42 | 依擊殺數排序的角色排行表。 |
+| `heatsvr.RankFirstDayCount` | [RankFirstDayCount](/zh/database/heatsvr-social-ranking#rankfirstdaycount) | 5 | 每日／連續第一名次數紀錄表，依 `(nType, nNation)` 區分排行類型與國家。 |
 
-| 資料表 | 連結 | 欄位數 | 備份列數 | 簡述 |
-| --- | --- | --- | --- | --- |
-| `heatsvr.CharMainLog` | [CharMainLog](/zh/database/heatsvr-archives#charmainlog) | 41 | 779 | 從 `CharMain` 清除的角色主檔封存表。 |
-| `heatsvr.CharInvenLog` | [CharInvenLog](/zh/database/heatsvr-archives#charinvenlog) | 52 | 779 | 由 `DeleteCharWeekly` 清除角色的物品欄封存表。 |
-| `heatsvr.CharSkillLog` | [CharSkillLog](/zh/database/heatsvr-archives#charskilllog) | 36 | 779 | 已清除角色的技能配置封存表。 |
-| `heatsvr.CharMedalLog` | [CharMedalLog](/zh/database/heatsvr-archives#charmedallog) | 15 | 779 | 從 `CharMedal` 清除的勳章封存表（與另外三張 `*Log` 表相同的封存角色筆數）。 |
+### `heatsvr` — `heatsvr-items-lobby`
 
-### heatsvrlog — `heatsvrlog`
+[前往頁面](/zh/database/heatsvr-items-lobby)
 
-| 資料表 | 連結 | 欄位數 | 備份列數 | 簡述 |
-| --- | --- | --- | --- | --- |
-| `heatsvrlog.GameLog` | [GameLog](/zh/database/heatsvrlog#gamelog) | 25 | 281,980 | 每角色每場對局結果日誌（所有備份中最大的表）。 |
-| `heatsvrlog.GameRoomLog` | [GameRoomLog](/zh/database/heatsvrlog#gameroomlog) | 13 | 21,468 | 遊戲房間開局記錄。 |
-| `heatsvrlog.CheatCharLog` | [CheatCharLog](/zh/database/heatsvrlog#cheatcharlog) | 8 | 40,907 | 反外掛違規日誌。 |
-| `heatsvrlog.SelItemLog` | [SelItemLog](/zh/database/heatsvrlog#selitemlog) | 6 | 20,846 | 高價物品商店買賣稽核日誌。 |
-| `heatsvrlog.ClanGameLog` | [ClanGameLog](/zh/database/heatsvrlog#clangamelog) | 15 | 0 | 公會戰結算日誌。 |
-| `heatsvrlog.GenItemLog` | [GenItemLog](/zh/database/heatsvrlog#genitemlog) | 6 | 0 | 隨機物品生成稽核日誌。 |
-| `heatsvrlog.TradeItemLog` | [TradeItemLog](/zh/database/heatsvrlog#tradeitemlog) | 18 | 5,180 | 玩家對玩家直接交易稽核日誌（**在 `heatsvrlog` 中，不在 `heatsvr`**——`db.md` 只按二進位分組所以歸錯了資料庫）。 |
+| 資料表 | 連結 | 欄位數 | 簡述 |
+| --- | --- | --- | --- |
+| `heatsvr.ItemBase` | [ItemBase](/zh/database/heatsvr-items-lobby#itembase) | 9 | 商店物品目錄表。 |
+| `heatsvr.GenMapItem` | [GenMapItem](/zh/database/heatsvr-items-lobby#genmapitem) | 9 | 地圖隨機物品生成規則表。 |
+| `heatsvr.GenLevelItem` | [GenLevelItem](/zh/database/heatsvr-items-lobby#genlevelitem) | 4 | 依等級群組分類的物品獎勵機率表。 |
+| `heatsvr.TodayMsg` | [TodayMsg](/zh/database/heatsvr-items-lobby#todaymsg) | 2 | 每日公告／橫幅訊息表。 |
+| `heatsvr.AuthLog` | [AuthLog](/zh/database/heatsvr-items-lobby#authlog) | 7 | `heatsvr` 內的帳號在線狀態表（結構不同於 `authsvr.AuthLog`）。 |
+| `heatsvr.gmacc` | [gmacc](/zh/database/heatsvr-items-lobby#gmacc) | 4 | GM（Game Master，遊戲管理員）帳號表。 |
+| `heatsvr.t_certificate` | [t_certificate](/zh/database/heatsvr-items-lobby#t_certificate) | 4 | 付費／憑證使用者狀態表。 |
+| `heatsvr.T_REJECT_QUEUE` | [T_REJECT_QUEUE](/zh/database/heatsvr-items-lobby#t_reject_queue) | 3 | 被拒絕使用者佇列表。 |
+| `heatsvr.OGB_TB_LOGIN_LOG` | [OGB_TB_LOGIN_LOG](/zh/database/heatsvr-items-lobby#ogb_tb_login_log) | 5 | `heatsvr` 內的舊版韓服 OGB 登入日誌表（無主鍵）。 |
+| `heatsvr.OGB_TB_LOGIN_LOGOUT_LOG` | [OGB_TB_LOGIN_LOGOUT_LOG](/zh/database/heatsvr-items-lobby#ogb_tb_login_logout_log) | 5 | `heatsvr` 內的舊版韓服 OGB 登入＋登出日誌表（無主鍵）。 |
+| `heatsvr.OGB_TB_LOGOUT_LOG` | [OGB_TB_LOGOUT_LOG](/zh/database/heatsvr-items-lobby#ogb_tb_logout_log) | 5 | `heatsvr` 內的舊版韓服 OGB 登出日誌表（無主鍵）。 |
 
-### upgradesvr — `upgradesvr`
+### `heatsvr` — `heatsvr-archives`
 
-| 資料表 | 連結 | 欄位數 | 備份列數 | 簡述 |
-| --- | --- | --- | --- | --- |
-| `upgradesvr.FileFtp` | [FileFtp](/zh/database/upgradesvr#fileftp) | 5 | 1 | Patch 下載伺服器（FTP）端點表。 |
-| `upgradesvr.FileVerIndex` | [FileVerIndex](/zh/database/upgradesvr#fileverindex) | 4 | 8 | Client 版本索引／已知版本表。 |
-| `upgradesvr.FileVersion` | [FileVersion](/zh/database/upgradesvr#fileversion) | 11 | 2,786 | 增量更新檔案清單（manifest）表。 |
-| `upgradesvr.Test` | [Test](/zh/database/upgradesvr#test) | 3 | 0 | 開發測試用表。 |
+[前往頁面](/zh/database/heatsvr-archives)
 
-二進位有引用但不在 2014 備份中的表：
+| 資料表 | 連結 | 欄位數 | 簡述 |
+| --- | --- | --- | --- |
+| `heatsvr.CharMainLog` | [CharMainLog](/zh/database/heatsvr-archives#charmainlog) | 41 | 從 `CharMain` 封存的角色主表歷史紀錄。 |
+| `heatsvr.CharInvenLog` | [CharInvenLog](/zh/database/heatsvr-archives#charinvenlog) | 52 | 由 `DeleteCharWeekly` 清除的角色物品欄封存表。 |
+| `heatsvr.CharSkillLog` | [CharSkillLog](/zh/database/heatsvr-archives#charskilllog) | 36 | 被封存清除角色的技能配置歷史表。 |
+| `heatsvr.CharMedalLog` | [CharMedalLog](/zh/database/heatsvr-archives#charmedallog) | 15 | 從 `CharMedal` 清除的勳章紀錄封存表。 |
 
-| 缺失的表 | 說明位置 | 欄位清單來源 |
+### `heatsvrlog` — `heatsvrlog`
+
+[前往頁面](/zh/database/heatsvrlog)
+
+| 資料表 | 連結 | 欄位數 | 簡述 |
+| --- | --- | --- | --- |
+| `heatsvrlog.GameLog` | [GameLog](/zh/database/heatsvrlog#gamelog) | 25 | 每角色對局結算日誌表。 |
+| `heatsvrlog.GameRoomLog` | [GameRoomLog](/zh/database/heatsvrlog#gameroomlog) | 13 | 遊戲房間開始日誌表。 |
+| `heatsvrlog.CheatCharLog` | [CheatCharLog](/zh/database/heatsvrlog#cheatcharlog) | 8 | 反外掛違規紀錄表。 |
+| `heatsvrlog.SelItemLog` | [SelItemLog](/zh/database/heatsvrlog#selitemlog) | 6 | 高價商店物品交易稽核表。 |
+| `heatsvrlog.ClanGameLog` | [ClanGameLog](/zh/database/heatsvrlog#clangamelog) | 15 | 公會戰結算日誌表。 |
+| `heatsvrlog.GenItemLog` | [GenItemLog](/zh/database/heatsvrlog#genitemlog) | 6 | 隨機生成物品日誌表。 |
+| `heatsvrlog.TradeItemLog` | [TradeItemLog](/zh/database/heatsvrlog#tradeitemlog) | 18 | 玩家間直接交易稽核日誌（**位於 `heatsvrlog` 資料庫而非 `heatsvr`**）。 |
+
+### `upgradesvr` — `upgradesvr`
+
+[前往頁面](/zh/database/upgradesvr)
+
+| 資料表 | 連結 | 欄位數 | 簡述 |
+| --- | --- | --- | --- |
+| `upgradesvr.FileFtp` | [FileFtp](/zh/database/upgradesvr#fileftp) | 5 | Patch 下載來源（FTP 伺服器）清單表。 |
+| `upgradesvr.FileVerIndex` | [FileVerIndex](/zh/database/upgradesvr#fileverindex) | 4 | 版本編號索引表。 |
+| `upgradesvr.FileVersion` | [FileVersion](/zh/database/upgradesvr#fileversion) | 11 | 增量 patch 檔案清單表。 |
+| `upgradesvr.Test` | [Test](/zh/database/upgradesvr#test) | 3 | 開發測試用資料表。 |
+
+### SQL 中有引用但不在 `db/*_2014.bak` 中的表
+
+| 缺失的表 | 說明位置 | 欄位名稱來源 |
 | --- | --- | --- |
-| `heatsvr.medalbase` | [medalbase](/zh/database/heatsvr-items-lobby#medalbase) | `LobbySvr.exe` SQL 字串 `0x473b38` |
-| `upgradesvr.delfileversion` | [delfileversion](/zh/database/upgradesvr#delfileversion) | `UpgradeSvr.exe` SQL 字串 `0x423178` |
-| `authsvr.em_tran` | [em_tran](/zh/database/authsvr#em_tran) | `authsvr.CallDacom` 預存程序的 INSERT 語句 |
+| `heatsvr.medalbase` | [medalbase](/zh/database/heatsvr-items-lobby#medalbase) | 勳章定義 `SELECT` 查詢的欄位清單（`nMedalID, chMedalName, nType, nKind, nClass`） |
+| `upgradesvr.delfileversion` | [delfileversion](/zh/database/upgradesvr#delfileversion) | 刪除清單 `SELECT` 查詢的欄位清單（與 `FileVersion` 欄位相同） |
+| `authsvr.em_tran` | [em_tran](/zh/database/authsvr#em_tran) | `authsvr.CallDacom` 預存程序 `INSERT` 語句的欄位清單 |
 
 預存程序完整說明：[預存程序](/zh/database/stored-procedures)。

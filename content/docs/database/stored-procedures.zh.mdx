@@ -1,176 +1,192 @@
 ---
 title: "預存程序"
-description: "全部 60 個遊戲預存程序：精確參數型別、呼叫二進位與經驗證的回傳值。"
+description: "全部 60 個使用者預存程序：精確參數型別、SQL 行為與回傳值說明。"
 ---
 
 <Callout type="warn" title="版本說明">
 
-本節內容以 2004 年外洩的 1.6 伺服器端版本為準（1.6-based 分析）。欄位定義與資料內容來自將 1.6 部署的 SQL Server 2014 備份（`db/*_2014.bak`）還原後匯出的 schema，並以 REA 對照 1.6 伺服器端二進位檔驗證。1.9 從未有公開外洩的伺服器端版本，因此本文件不涵蓋 1.9 的資料庫細節。
+本節以 **1.6 版為分析基礎**（源自 2004 年伺服器版本）記錄其 SQL Server 資料庫。資料表與預存程序定義來自將 `db/authsvr_2014.bak`、`db/heatsvr_2014.bak`、`db/heatsvrlog_2014.bak` 與 `db/upgradesvr_2014.bak`（SQL Server 2014 備份，內部版本 `782`）還原後匯出的結構中繼資料與 DDL。欄位可能值說明取自預存程序 SQL 主體、Schema 預設限制、延伸屬性與領域代碼值。**本文件刻意不包含即時資料內容或備份資料列數統計。** 1.9 從未有公開外流的伺服器端，因此不涵蓋 1.9 的資料庫細節。
 
 </Callout>
 
-本頁列出所有 **60 個遊戲預存程序**，依所屬資料庫分組：
-- `authsvr`：**17** 個遊戲預存程序（另有 31 個 `dt_*` Visual Database Tools 程序未列）
-- `heatsvr`：**36** 個遊戲預存程序（另有 31 個 `dt_*` 程序）
-- `heatsvrlog`：**7** 個遊戲預存程序（另有 31 個 `dt_*` 程序）
-- `upgradesvr`：**0** 個遊戲預存程序（對 `upgradesvr` 的存取全部是直接 inline `SELECT`）
+本頁記錄四個已還原資料庫中全部 **60 個使用者預存程序**（程序名稱、參數名稱、SQL 型別與 `OUTPUT` 旗標來自 `sys.procedures`、`sys.parameters` 與 `sys.types`；行為與回傳值直接讀自各程序的 T-SQL `OBJECT_DEFINITION` 原始定義）：
 
-參數名稱、SQL 型別與 `OUTPUT` 旗標直接取自還原資料庫的 `sys.parameters`；行為與回傳值說明來自每個預存程序的 `OBJECT_DEFINITION` 原始 SQL，並在標明處結合 REA 對呼叫端二進位反編譯的驗證。
+- `authsvr`：**17** 個使用者預存程序
+- `heatsvr`：**36** 個使用者預存程序
+- `heatsvrlog`：**7** 個使用者預存程序
+- `upgradesvr`：**0** 個使用者預存程序
 
-**如何讀取回傳結果（寫 ODBC 客戶端或重製伺服器時很重要）：**
-- 多數程序結尾是 `RETURN @@ERROR`（或裸 `RETURN` → 回傳 `0`）。這個 T-SQL `RETURN` 值是**錯誤/狀態整數（成功為 `0`）**，不是業務結果。
-- 業務結果由程序內的 **`SELECT` 結果集**回傳：
-  - `SELECT @bCount` / `SELECT @ReturnValue` → 回傳 1 列 1 欄、值為該變數的結果集。
-  - `SELECT @@ERROR` → 回傳 1 列整數結果集（前一句 SQL 成功時值為 `0`）。
-  - `SELECT @nRank, @nExp, @nKill, @nDead`（`GetRankOfCharRank`）→ 回傳 1 列 4 欄的結果集。
-  - **沒有**任何 `SELECT` 的程序 → **不回傳結果集**（呼叫端只能檢查執行是否成功）。
-  - 1.6 `LobbySvr.exe` 的 ODBC 包裝函式（`FUN_0040e8a6` 等）在 `SQLExecDirect` 後檢查 `SQLNumResultCols`，用 `SQLFetch`（`FUN_0043577a`）抓取列並以 `SQLGetData` 讀取**第 0 欄**——與讀取 `SELECT` 結果集第一欄的方式吻合，而不是讀 `RETURN` 值。
-- **`EXEC string found in` 欄說明：** 列出 `server/` 下含有靜態 `EXEC <程序名>` SQL 字面值 `.exe` 檔（`LobbySvr` 各營運變體歸併為 `LobbySvr.exe`，`AuthSvr0` 歸入 `AuthSvr.exe`，`LMSvr0` 歸入 `LMSvr.exe`）。字串存在屬靜態證據——有些字串位於舊版或冷門分支，且 **`EXEC` 實際在哪個實體資料庫執行取決於該次呼叫所用連線的 ODBC DSN 預設資料庫**（例如 `LobbySvr.exe` 的日誌 `EXEC` 走 `HeatSvrLog` DSN → `heatsvrlog`；`AuthSvr.exe` 的 `HEATGAME_GET_GAMEROOM_CHN` 走 `[ChnCertiDB] DSN = HeatSvr` → `heatsvr`）。沒有找到 `EXEC` 字串的以 `—` 表示，這類程序由外部 SQL 排程/腳本呼叫，或在 1.6 二進位中未被直接呼叫。
+每個資料庫另外還有 31 個微軟標準的 `dt_*` Visual Database Tools 程序（SQL Server 圖形設計工具使用的系統工具程序）——它們屬於微軟工具而非遊戲邏輯，本頁一律省略。
 
-<Callout type="info" title="不同資料庫中有同名但內容不同的預存程序">
+### 如何解讀預存程序的回傳值（T-SQL 語意重點）
 
-- `HEATGAME_LOGIN_CHN` 與 `HEATGAME_LOGOUT_CHN` 同時存在於 **`authsvr` 和 `heatsvr`**，而且**本體不同**（`authsvr` 版更新 `AuthLog.nLobbySvrID`；`heatsvr` 版更新 `heatsvr.AuthLog.nstat`，且在登出時計算 `CharMain` 的遊戲時間獎金）。所有二進位（`LMSvr.exe`、`LobbySvr.exe`）送出的都是未帶資料庫前綴的 `EXEC HEATGAME_LOGIN_CHN ...` / `HEATGAME_LOGOUT_CHN ...`，因此實際執行哪一份由連線的 ODBC DSN 預設資料庫決定（隨附 `LMsvr.ini` 的 `[ChnLogDB]` 設為 `DSN = HeatSvr`）。
-- `idxreset` 同時存在於 **`heatsvr` 和 `heatsvrlog`**，但用途不同（`heatsvr` 版更新 `NewCharInven`/`CharMedal`/`CharSkill` 的 `nCharID`；`heatsvrlog` 版跨庫讀 `heatsvr.dbo.charmain` 來更新 `GameLog.nCharID`）。
-- 二進位 `EXEC` 字串中出現的每個預存程序名稱都能在還原的資料庫中找到——但不一定在你直覺以為的那個資料庫（`Set*Log*` 系列在 `heatsvrlog`；`HEATGAME_GET_GAMEROOM_CHN` 在 `heatsvr`）。
+在 SQL Server 中，透過 `EXEC` 或應用程式呼叫預存程序時，有三個很容易混淆的輸出管道：
+
+1. **`SELECT` 結果集（Result Set）** —— 以資料列與欄位形式回傳給呼叫端的查詢結果：
+   - `SELECT @bCount` 或 `SELECT @ReturnValue`（**沒有 `=` 號**）會產生一個 **1 列 1 欄的結果集**，內容為該變數的值。
+   - `SELECT @@ERROR` 會產生 **1 列 1 欄的結果集**，內容是前一句 SQL 語句的錯誤碼（成功時為 `0`）。多數角色更新預存程序在結尾都這樣做。
+   - `SELECT tc_certificate FROM ...` 回傳多列的結果集，欄位為 `tc_certificate`（`GetCertificate`、`GetCertificate_test`）。
+   - `SELECT @nRank, @nExp, @nKill, @nDead`（`GetRankOfCharRank`）回傳 **1 列 4 欄**的結果集。
+2. **賦值用 `SELECT`（不是結果集）：** 形如 `SELECT @var = expr` 的語句（例如 `SetCheatCharLogSP`、`SetGameLog`、`SetItemLogSP` 結尾的 `SELECT @bCount = @@ERROR`，或 `GetIdxOfGame` 的 `SELECT @bCount = 1`）**只會設定本機變數，不會回傳任何列給呼叫端**。以這種語句結尾的程序會回傳**零個結果集**。
+3. **`RETURN <expr>` 狀態碼（T-SQL 的 `RETURN` 回傳參數）：** 以單一整數回傳值形式回傳，**不是**資料表的一列：
+   - `RETURN @@ERROR` 回傳當下的 SQL 錯誤碼（前一句語句成功時通常為 `0`——注意在最後一句是變數賦值 `SELECT` 的情況下，`@@ERROR` 反映的是該賦值語句本身的執行狀態，正常即為 `0`）。
+   - `heatsvr.HEATGAME_GET_REJECTED_USER` 的 `RETURN @iCount` 回傳的是**本次取出的不重複使用者數量**，而非 `@@ERROR`。
+   - 主體中**沒有 `RETURN` 語句**的程序（`AppedCertificate`、`T3_Test`、`GetCertificate`、`GetCertificate_test`）採用 SQL Server 的隱含回傳值（正常執行完畢回傳 `0`）。
+
+<Callout type="info" title="不同資料庫中的同名預存程序">
+
+有幾個程序名稱在多個資料庫中都存在——呼叫時建議使用明確的完整名稱（`database.dbo.ProcedureName`），以免執行到不同版本的 SQL 主體：
+
+- **`HEATGAME_LOGIN_CHN`** 同時存在於 `authsvr` 與 `heatsvr`：
+  - `authsvr.HEATGAME_LOGIN_CHN` 更新或插入 `authsvr.AuthLog` 並設定 `nLobbySvrID = @server` 與 `tConnect`（`authsvr.AuthLog` 本身**沒有** `nstat` 欄位）。
+  - `heatsvr.HEATGAME_LOGIN_CHN` 更新或插入 `heatsvr.AuthLog` 並設定 **`nstat = 1`**（在線旗標）。
+- **`HEATGAME_LOGOUT_CHN`** 同時存在於 `authsvr` 與 `heatsvr`：
+  - `authsvr.HEATGAME_LOGOUT_CHN` 設定 `authsvr.AuthLog.tdisConnect = getdate()` 與 `nLobbySvrID = @server`——**不發放金幣**。
+  - `heatsvr.HEATGAME_LOGOUT_CHN` 設定 `heatsvr.AuthLog.nstat = 0` 與 `tdisConnect`，並**為 `CharMain.nMoney` 加算遊戲時間獎金** `(@otm * 1500) * (nHYstat + 1)`（上限 `2,000,000,000`），同時更新 `npaytime` 與 `npaymony`。
+- **`idxreset`** 同時存在於 `heatsvr` 與 `heatsvrlog`：
+  - `heatsvr.idxreset` 將 `newcharinven`、`charmedal`、`charskill` 的 `nCharID` 對齊 `CharMain`。
+  - `heatsvrlog.idxreset` 跨資料庫讀取 **`heatsvr.dbo.charmain`** 來更新 **`heatsvrlog.GameLog`** 的 `nCharID`。
+
+另外有**引用不存在於 `db/*_2014.bak` 中表格的程序**：`authsvr.CallDacom`（插入 `em_tran`）與 `heatsvr.GetCertificate_test`（查詢 `t_certificate_test`），以及對 `medalbase`／`delfileversion` 的查詢——若未另外建立這些目標表，執行時會發生物件不存在（invalid object）錯誤。
 
 </Callout>
 
-## authsvr — 遊戲預存程序（17 個）
+## authsvr — 使用者預存程序（17 個）
 
 ### 帳號驗證與重複登入檢查
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `GetIsDuplUser` | `@strAccount` `nvarchar(50)` | `AuthSvr.exe`, `LobbySvr.exe` | 重複登入檢查：統計 `AuthLog` 中 `chaccount = @strAccount AND tdisconnect = 0`（仍在線）的筆數。回傳**結果集 `SELECT @bTrue`**：`0` = 目前無在線工作階段，`> 0` = 已在別處登入（回傳實際符合列數，不僅止於 `1`）。 |
-| `HeatGame_GET_AUTH` | `@Account` `char(12)`, `@password` `char(12)`<br />`@IDX` `int` | `AuthSvr.exe` | 非 CHN 驗證（`HeatGame_GET_AUTH`）：以 `@Account` 查 `AccountMain.chPassword` 並與 `@password` 比對。回傳**單列結果集 `SELECT @IDX`**：密碼相符回 `1`，否則回 `0`（`@IDX` 是傳值參數、非 `OUTPUT`，只改本地變數）。**不檢查 `nNowstat`**（封鎖帳號只要密碼對仍回 `1`）；找不到帳號時也回 `0`。 |
-| `HeatGame_GET_AUTH_CHN` | `@Account` `char(24)`, `@password` `char(24)`<br />`@TYPE` `int` | `AuthSvr.exe` | 中文版驗證（`HeatGame_GET_AUTH_CHN`）：讀取 `AccountMain` 的 `chPassword` 與 `nNowstat`。回傳**結果集 `SELECT @ReturnValue`**，驗證結果碼如下：<br />`1` = 密碼正確且 `nNowstat != 1`（成功）<br />`2` = 帳號存在但密碼錯誤<br />`0` = 帳號不存在（`@PassTemp is null`）<br />`100` = 帳號遭封鎖（`nNowstat = 1`，註解「检查是否被封的号」） |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `GetIsDuplUser` | `@strAccount` `nvarchar(50)` | 重複登入檢查。參數：`@strAccount`。統計 `authlog` 中 `chaccount = @strAccount` 且 `tdisconnect = 0`（未關閉）的列數。以**單欄結果集 `SELECT @bTrue`** 回傳在線工作階段數（`0` = 無在線工作階段），並以 **`RETURN @@ERROR`** 回傳錯誤碼。 |
+| `HeatGame_GET_AUTH` | `@Account` `char(12)`, `@password` `char(12)`<br />`@IDX` `int` | 基本密碼比對（`HeatGame_GET_AUTH`）。參數：`@Account char(12)`、`@password char(12)`、`@IDX int`（輸入的 `@IDX` 會被覆寫）。若 `(SELECT chPassword FROM AccountMain WHERE chAccountName = @Account) = @Password` 則設 `@IDX = 1`，否則設 `@IDX = 0`。以 **`SELECT @IDX` 結果集** 回傳（`1` = 密碼相符，`0` = 不符或帳號不存在），並 **`RETURN @@ERROR`**。**不檢查** `nNowstat` 封鎖狀態。 |
+| `HeatGame_GET_AUTH_CHN` | `@Account` `char(24)`, `@password` `char(24)`<br />`@TYPE` `int` | 主要 `_CHN` 登入驗證程序。參數：`@Account char(24)`、`@password char(24)`、`@TYPE int`（`@TYPE` 宣告但主體未使用）。從 `AccountMain` 依 `chAccountName = @Account` 讀取 `chPassword` 至 `@PassTemp`、`nNowstat` 至 `@nstat`。以 **`SELECT @ReturnValue` 結果集** 回傳以下確切代碼：<br />`1` = 密碼正確且 `nNowstat <> 1`（**驗證成功**）<br />`2` = 密碼錯誤（`@PassTemp <> @password`）<br />`0` = 帳號不存在（`@PassTemp IS NULL`）<br />`100` = 密碼正確但 `nNowstat = 1`（**帳號被封鎖**）<br />另執行 `RETURN @@ERROR` 作為 SQL 錯誤碼回傳參數（與結果集數值分開）。 |
 
 ### 登入工作階段記錄（`AuthLog` / `AuthLogOut`）
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `GetLastIdx` | —（無參數） | `LMSvr.exe`, `LobbySvr.exe` | 讀取最新一筆 `AuthLog`（`order by idx desc`）的 `nUniqID`。回傳**結果集 `SELECT @bTrue`**：最新的 `nUniqID`（若為 `NULL`——例如空表——則回傳 `1`）。名稱雖叫 GetLastIdx，實際讀的是 `nUniqID`。 |
-| `GetLastTimeChar` | `@strCharName` `nvarchar(50)` | `LobbySvr.exe` | 找出角色 `@strCharName` 最新的一筆 `AuthLog`（`ORDER BY idx DESC TOP 1`）。回傳**結果集 `SELECT @sTime`** 的 `tconnect`（`smalldatetime`）——該角色最後登入時間；若從未登入則為 `NULL`。 |
-| `LogOutAccount` | `@strAccount` `varchar(24)` | — | 關閉某帳號所有未登出工作階段：`update authlog set tdisconnect = Getdate() where chaccount = @strAccount and tdisconnect = 0`。額外執行 `SELECT @bTrue`（`@bTrue` 從未指派，結果欄恆為 `NULL`），並 `RETURN @@ERROR`。 |
-| `NewLogOutUser` | `@nIdx` `int` | `LobbySvr.exe` | 以列 `idx` 關閉單一工作階段：`update authlog set tdisconnect = getdate() where idx = @nIdx`。回傳**結果集 `SELECT @nIdx`**（原樣回傳輸入編號）；T-SQL `RETURN @@ERROR` 回傳錯誤碼（無錯為 `0`）。 |
-| `NewSetAuthLogOutChar` | `@nUniqID` `int`, `@strAccount` `nvarchar(50)`<br />`@strCharName` `nvarchar(50)`, `@nLobbyID` `int`<br />`@strIP` `varchar(32)` | `LMSvr.exe`, `LobbySvr.exe` | 在 `authlogOut`（`AuthLogOut`）寫入一筆已關閉工作階段記錄，`tconnect` 直接寫死 `0`（`1900-01-01`），`tdisconnect = GetDate()`，`npaytype = '0'`。無 `SELECT` 結果集（只 `RETURN @@ERROR`）。 |
-| `NewSetLogChar` | `@nUniqID` `int`, `@strAccount` `nvarchar(50)`<br />`@strCharName` `nvarchar(50)`, `@nLobbyID` `int`<br />`@strIP` `varchar(32)` | `LMSvr.exe`, `LobbySvr.exe` | 在 `authlog`（`authsvr.AuthLog`）新增一列開啟的工作階段：`nUniqID = @nUniqID`、`chaccount`、`chcharname`、`tconnect = GetDate()`、`tdisconnect = 0`、`npaytype = '0'`、`nlobbysvrid = @nLobbyID`、`chconnectip = @strIP`。**不回傳 SELECT 結果集**（只有 `RETURN @@ERROR`），`idx` 自動遞增。 |
-| `SetAccountChar` | `@strchar` `varchar(24)`, `@nLobbyid` `int`<br />`@strAccount` `varchar(24)` | — | 將角色與大廳編號綁定到某帳號所有在線工作階段列：`update authlog set chcharname = @strchar, nlobbysvrid = @nLobbyid where chaccount = @strAccount and tdisconnect = 0`。無結果集（`RETURN @@ERROR`）。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `GetLastIdx` | —（無參數） | 讀取 `authlog` 最新一筆紀錄的 `nUniqID`（`SELECT TOP 1 ... ORDER BY idx DESC`）；若為 `NULL` 則設為 `1`。以 **`SELECT @bTrue` 結果集** 回傳該 `nUniqID`（表為空或值為 `NULL` 時回傳 `1`），並以 **`RETURN @@ERROR`** 回傳錯誤碼。無輸入參數。 |
+| `GetLastTimeChar` | `@strCharName` `nvarchar(50)` | 找出角色 `@strCharName` 最近一筆 `authlog` 紀錄的 `tconnect` 時間（`TOP 1 ... WHERE chcharname = @strCharName ORDER BY idx DESC`）存入 `@sTime`（`smalldatetime`）。以 **`SELECT @sTime` 結果集** 回傳該登入時間（無紀錄時為 `NULL`），並 **`RETURN @@ERROR`**。參數：`@strCharName nvarchar(50)`。 |
+| `LogOutAccount` | `@strAccount` `varchar(24)` | 關閉某帳號所有在線工作階段。參數：`@strAccount varchar(24)`。執行 `update authlog set tdisconnect = Getdate() where chaccount = @strAccount and tdisconnect = 0`。隨後執行 **`SELECT @bTrue`**——但 `@bTrue` **從未被賦值**，因此**結果集一律為單列 `NULL`**。回傳碼：**`RETURN @@ERROR`**。 |
+| `NewLogOutUser` | `@nIdx` `int` | 依 `idx` 關閉單一工作階段列。參數：`@nIdx int`。執行 `update authlog set tdisconnect = getdate() where idx = @nIdx`。以 **`SELECT @nIdx` 結果集** 回傳傳入的 `@nIdx` 數值（不論是否比對到資料列都原樣回傳），並 **`RETURN @@ERROR`**。 |
+| `NewSetAuthLogOutChar` | `@nUniqID` `int`, `@strAccount` `nvarchar(50)`<br />`@strCharName` `nvarchar(50)`, `@nLobbyID` `int`<br />`@strIP` `varchar(32)` | 將一筆已關閉的工作階段寫入 `authlogOut`（`AuthLogOut`）。參數：`@nUniqID`、`@strAccount`、`@strCharName`、`@nLobbyID`、`@strIP`。插入值為 `tconnect = 0`（字面 `0` 即 `1900-01-01`）、`tdisconnect = getdate()`、`npaytype = '0'`，其餘取自對應參數。**不回傳結果集**；執行 **`RETURN @@ERROR`**。此程序**不會修改** `AuthLog`。 |
+| `NewSetLogChar` | `@nUniqID` `int`, `@strAccount` `nvarchar(50)`<br />`@strCharName` `nvarchar(50)`, `@nLobbyID` `int`<br />`@strIP` `varchar(32)` | 在 `authlog`（`authsvr.AuthLog`）開啟新的工作階段列。參數：`@nUniqID`、`@strAccount`、`@strCharName`、`@nLobbyID`、`@strIP`。插入 `tconnect = getdate()`、`tdisconnect = 0`、`npaytype = '0'`，其餘欄位取自對應參數。**不回傳結果集**；執行 **`RETURN @@ERROR`**。 |
+| `SetAccountChar` | `@strchar` `varchar(24)`, `@nLobbyid` `int`<br />`@strAccount` `varchar(24)` | 將角色名稱與大廳編號綁定到帳號的未關閉工作階段。參數：`@strchar varchar(24)`、`@nLobbyid int`、`@strAccount varchar(24)`。執行 `update authlog set chcharname = @strchar, nlobbysvrid = @nLobbyid where chaccount = @strAccount and tdisconnect = 0`。**不回傳結果集**；執行 **`RETURN @@ERROR`**。不更新該表的 `nCharID` 欄。 |
 
 ### CHN 計費 / 憑證與在線狀態掛鉤
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `HEATGAME_LOGIN_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `LMSvr.exe`<br />*（同名程序也存在於其他 DB，由 DSN 預設 DB 決定執行哪份）* | `authsvr` 版登入標記（若 LMSvr 的 `ChnLogDB` DSN 指向 `authsvr` 則執行這份）：在交易中若 `AuthLog` 已有該帳號則更新 `chConnectIP = @uip`、`tConnect = getdate()`、`nLobbySvrID = @server`；否則插入新列（`nUniqID = 0`）。依 `@@Error` 決定 COMMIT 或 ROLLBACK。無結果集。對照 `heatsvr.HEATGAME_LOGIN_CHN` 是更新 `nstat` 而非 `nLobbySvrID`。 |
-| `HEATGAME_LOGOUT_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `LMSvr.exe`<br />*（同名程序也存在於其他 DB，由 DSN 預設 DB 決定執行哪份）* | `authsvr` 版登出標記：在交易中若 `AuthLog` 已有該帳號則更新 `chConnectIP`、`tdisConnect = getdate()`、`nLobbySvrID = @server`；否則插入新列時**未包含 `tdisconnect` 欄**，使其落入預設 `0`（程式邏輯小瑕疵——找不到既有列時新插入的列 `tdisconnect` 反而會是 `0`）。成功即 COMMIT。無結果集。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `HEATGAME_LOGIN_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `authsvr` 登入標記程序。參數：`@Uid varchar(12)`、`@UIP varchar(16)`、`@server int`。在交易中（`SET NOCOUNT ON`）以 `READUNCOMMITTED` 檢查 `AuthLog` 是否存在 `chAccount = @uid`：存在則更新 `chConnectIP = @uip, tConnect = getdate(), nLobbySvrID = @server`；否則新增一列（`nUniqID = 0`、其餘如上）。無錯誤則提交，否則回滾。**無結果集**，執行 `RETURN @@ERROR`。注意：此版本**只按 `chAccount` 篩選**（不篩選 `tDisconnect`），且與 `heatsvr.HEATGAME_LOGIN_CHN` 寫入不同欄位。 |
+| `HEATGAME_LOGOUT_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `authsvr` 登出標記程序。參數：`@Uid varchar(12)`、`@UIP varchar(16)`、`@server int`。在交易中檢查 `AuthLog` 是否存在 `chAccount = @uid`：存在則更新 `chConnectIP = @uip, tdisConnect = getdate(), nLobbySvrID = @server`；否則新增一筆帶 `tdisConnect = getdate()` 的列（`nUniqID = 0`）。依 `@@Error` 提交或回滾。**無結果集**，執行 `RETURN @@ERROR`。**不發放**遊戲時間金幣（不同於 `heatsvr.HEATGAME_LOGOUT_CHN`）。 |
 
 ### 啟動清理與封存維護
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `ResetAuthLog` | —（無參數） | `LMSvr.exe`, `LobbySvr.exe` | 啟動/復原清理：將 `AuthLog` 中 `nUniqID` 尚未出現在 `AuthLogOut` 的殘留列複製到 `AuthLogOut`，並將封存列的 `tdisconnect` 設為 `getdate()`。注意：**不會**從 `AuthLog` 刪除或關閉原列本身；且封存列的 `tconnect` 因未列入 INSERT 而保留預設 `0`（`1900-01-01`）。無結果集（`RETURN @@ERROR`）。 |
-| `ResetLobbySvr` | `@nIdx` `int` | `LMSvr.exe`, `LobbySvr.exe` | 將屬於指定大廳 `@nIdx`（`nLobbySvrID = @nIdx`）的未關閉 `AuthLog` 列封存到 `AuthLogOut`，`tdisconnect = getdate()`（只給 `nUniqID` 與 `tdisconnect` 兩欄，故 `chAccount` 會是預設 `'noname'`、其餘欄為預設/`NULL`）。不會更新原 `AuthLog` 列。無結果集。 |
-| `ResetnUniqID` | —（無參數） | — | 把 `AuthLog` 所有列的 `nUniqID` 重編為與 `idx` 相同（從最小 `idx` 到最大 `idx` 逐數字迴圈 `UPDATE ... where idx = @nReNum`，不存在的 `idx` 自然跳過）。逐列更新效率低。無結果集（`RETURN @@ERROR`）。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `ResetAuthLog` | —（無參數） | 將 `AuthLog` 的資料複製到 `AuthLogOut` 的例行維護。無參數。執行 `INSERT INTO authlogOut(...) SELECT ..., getdate(), ... FROM authlog WHERE nUniqID NOT IN (SELECT nUniqID FROM authlogOut)`。只複製 `AuthLogOut` 中**尚未出現過的** `nUniqID`（**不會刪除 `AuthLog` 列**，也不篩選 `tDisconnect = 0`）。**不回傳結果集**；執行 **`RETURN @@ERROR`**。注意：若子查詢結果含 `NULL`，`NOT IN` 將比對不到任何列。 |
+| `ResetLobbySvr` | `@nIdx` `int` | 依大廳編號將紀錄插入 `AuthLogOut`。參數：`@nIdx int`（大廳編號）。從 `authlog` 中篩選 `nLobbySvrID = @nIdx` 且 `nUniqID NOT IN (SELECT nUniqID FROM authlogOut)` 的列，插入 `(nUniqID, getdate())`。**不會刪除 `AuthLog` 中的列**。**不回傳結果集**；執行 **`RETURN @@ERROR`**。同樣受 `NOT IN` 遇到 `NULL` 的注意事項影響。 |
+| `ResetnUniqID` | —（無參數） | 將 `AuthLog.nUniqID` 對齊為 `idx`。無參數。取得 `authlog` 中最小 `idx` 與最大 `idx`，以迴圈從最小值遞增到最大值，逐次執行 `UPDATE AuthLog SET nUniqID = @nReNum WHERE idx = @nReNum`。**不回傳結果集**；執行 **`RETURN @@ERROR`**。 |
 
 ### 韓版舊制 / 暫存匯入 / 特殊用途工具
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `CallDacom` | —（無參數） | `LMSvr.exe`, `LobbySvr.exe` | 名稱雖像 DACOM 計費介面，但程序本體實際是**管理員 SMS 簡訊告警**：寫死 11 組韓國手機號碼，插入 `AuthSvr.em_tran`（韓式 EMS/SMS 簡訊閘道佇列表），回撥號碼 `'02-575-2883'`、`tran_status = '1'`、`tran_date = getdate()`，訊息為韓文 `서버에 이상이 있습니다`（意為「伺服器發生異常」）。`em_tran` **不存在**於 2014 `authsvr` 備份中，直接對此備份執行會在第一句 INSERT 失敗（最後 `RETURN @@ERROR` 回報錯誤碼）。無 `SELECT` 結果集。 |
-| `T3_Test` | —（無參數） | — | 手動匯入工具：用 cursor 掃 `Temp`（`chAccountName, chPassword, tCreateTime`），將 `AccountMain` 尚未存在的帳號插入 `AccountMain`（只複製 `chAccountName`、`chPassword`、`tCreateTime` 三欄——`nNowstat`/`nPayType` 不會被複製）。無結果集。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `CallDacom` | —（無參數） | 不接收參數、**不回傳結果集**，結尾無明確 `RETURN`（SQL Server 隱含回傳）。名稱雖讓人聯想到 DACOM 計費，但 SQL 主體實際執行 11 句寫死的 `INSERT INTO AuthSvr.em_tran(tran_phone, tran_callback, tran_status, tran_date, tran_msg)`（`tran_status` 為 `'1'`、`tran_date` 為 `getdate()`，韓文訊息 `'서버에 이상이 있습니다'` 意為「伺服器有問題」），屬於**管理員簡訊警示掛點**。目標表 `em_tran` **不在 `db/authsvr_2014.bak` 中**，若未建立該表，呼叫時會在第一句 `INSERT` 失敗。 |
+| `T3_Test` | —（無參數） | 帳號匯入工具（無參數）。開啟本機游標掃描 `SELECT chAccountName, chPassword, tCreateTime FROM Temp`，逐筆檢查 `AccountMain` 中該 `chAccountName` 的 `COUNT(*)`，若為 `0` 則執行 `Insert Into AccountMain(chAccountName, chPassword, tCreateTime)`（其餘欄位採用預設值或 `NULL`）。最後關閉並釋放游標。**不回傳結果集**，隱含回傳。 |
 
-## heatsvr — 遊戲預存程序（36 個）
+## heatsvr — 使用者預存程序（36 個）
 
 ### 角色更新、存檔、改名與技能/物品寫入
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `AddMedalFirstDay` | `@chCharName` `nvarchar(50)`, `@nMedalID` `int` | `LobbySvr.exe` | 勳章檢查程序（名稱像是每日發勳章，**但本體完全不會寫入或新增勳章**）：檢查 `CharMedal` 中 `@chCharName` 的 10 個勳章格是否已包含 `@nMedalID`。若已存在（`@bTempCount > 0`）會執行 `select * from charmedal`（**沒有 WHERE 條件——會回傳整張 `CharMedal` 表所有列所有欄！**）；若不存在則**不回傳任何結果集**。最後 `RETURN @@ERROR`。 |
-| `CharNameChangeNOSP` | `@chcharname` `nvarchar(50)` | `LobbySvr.exe` | 此備份中的改名相關半成品程序：只執行 `update charmain set nHp = 0 where chcharname = @chcharname`（**不會修改任何名字欄位**——儘管名稱叫 `CharNameChangeNOSP`）。回傳 `SELECT @@ERROR`（成功時結果集為整數 `0`），並 `RETURN @@ERROR`。 |
-| `CharNameChangeSP` | `@chcharname` `nvarchar(50)`, `@chAccount` `nvarchar(50)`<br />`@chcharnameold` `nvarchar(50)`, `@nCharID` `int` | `LobbySvr.exe` | 完整改名連動（SP 版）：修改 `charmain.chcharname`（並把 `nHp` 設為 `0`），並將新名字同步 UPDATE 到 `charfriend.chcharname`、`charfriend.chfriend`、`charmedal.chcharname`、`charskill.chcharname`、`newcharinven.chcharname`；再插入一筆改名記錄到 `ChangeCharNameLog`（新名、舊名、`@nCharID`、`getdate()`）。注意：**不會**連動更新 `CharRank` 各榜或 `ClanMain` 的名字欄，且沒有明確 `TRANSACTION` 包住多句 UPDATE（中途失敗可能部分更新）。回傳 `SELECT @@ERROR` 結果集。 |
-| `CheckCharNameChange` | `@chCharName` `nvarchar(50)`, `@chAccount` `nvarchar(50)` | `LobbySvr.exe` | 改名可用性檢查（含已知 SQL NULL 比較 bug）：以 `TOP 1` 查 `@chCharName` 的 `chaccount`。回傳結果集 `SELECT @bCount`（1 列）：同帳號回 `0`；因為 `else if(@chAccountTemp = NULL)` 用了 `=` 而非 `IS NULL`（在 SQL 三值邏輯下永遠是 UNKNOWN），原本要回 `1` 的分支永遠進不去，名字可用時會落入 `ELSE` 回 `0`——實際幾乎總是回 `0`。 |
-| `GetExpOfAccount` | `@nExp` `nvarchar(50)` | `LobbySvr.exe` | 回傳**該帳號第一個符合角色的經驗值**（不是帳號經驗總和！）：`SELECT TOP 1 @bCount = nexp FROM charmain WHERE chaccount = @nExp AND nstat = 0`（沒有 `ORDER BY`，取任意一個未刪除角色；參數名 `@nExp` 實際接收帳號名稱字串 `nvarchar(50)`）。回傳結果集 `SELECT @bCount`（1 列，查無角色時為 `NULL`）。 |
-| `GetIDOFCHAR` | `@chCharName` `nvarchar(50)` | `LobbySvr.exe` | 將角色名稱轉成數值 ID：`select @bCount = ncharid from charmain where chcharname = @chCharName`（未篩選 `nStat`）。回傳結果集 `SELECT @bCount`，值為 `nCharID`（查無角色名則為 `NULL`）。 |
-| `GetTotalNumOfChar` | —（無參數） | `LobbySvr.exe` | 角色總數統計：`SELECT @nCount = count(chcharname) FROM charmain`（未篩選 `nStat`，連軟刪除角色也算入）。回傳結果集 `SELECT @nCount`（1 列）。 |
-| `UpdateCharInven` | `@ncount` `int`, `@nItemID00` `int`<br />`@nItemID01` `int`, `@nItemID02` `int`<br />`@nItemID03` `int`, `@nItemID04` `int`<br />`@nItemID05` `int`, `@nItemID06` `int`<br />`@nItemID07` `int`, `@nItemID08` `int`<br />`@nItemID09` `int`, `@nItemID10` `int`<br />`@nItemID11` `int`, `@nItemID12` `int`<br />`@nItemID13` `int`, `@nItemID14` `int`<br />`@nItemID15` `int`, `@nItemID16` `int`<br />`@nItemID17` `int`, `@nItemID18` `int`<br />`@nItemID19` `int`, `@nItemID20` `int`<br />`@chcharname` `nvarchar(50)` | — | 只更新 `newcharinven` 的 `ncount` 與格位 `nitemID00`–`nitemID20`（`where chcharname = @chcharname`）。注意**不會**更新 `21`–`46` 格（LobbySvr 改用 inline SQL 更新 `00`–`29` 格）。回傳 `SELECT @@ERROR` 結果集。 |
-| `UpdateCharMain` | `@nNationType` `int`, `@nSexType` `int`<br />`@nHeadType` `int`, `@nPlayRound` `int`<br />`@nPlayAlive` `int`, `@nFaceType` `int`<br />`@nHairType` `int`, `@nBodyType` `int`<br />`@nExp` `int`, `@nKillNum` `int`<br />`@nDeadNum` `int`, `@nMoney` `int`<br />`@nRank` `int`, `@nTotalRank` `int`<br />`@nRemainSkillpoint` `int`, `@nHeadShot` `int`<br />`@nFirstKill` `int`, `@nFirstDead` `int`<br />`@nDoubleKill` `int`, `@nMultiKill` `int`<br />`@nUnbelievable` `int`, `@nBombPlant` `int`<br />`@nBombDefused` `int`, `@nSuicide` `int`<br />`@nTeamKill` `int`, `@tGameTime` `int`<br />`@nStat` `int`, `@nWin` `int`<br />`@nLose` `int`, `@chcharname` `nvarchar(50)` | `LobbySvr.exe` | 角色全欄批量存檔：依 `@chcharname` 更新 `charmain` 的 29 個數值欄（`nNationType` 至 `nLose` 共 29 個 `int` 參數——**包含 `nStat`**，呼叫端傳什麼值就覆寫成什麼值！不會更新 `nHP`、`nClanID`、`tDelete` 等欄）。回傳 `SELECT @@ERROR` 結果集（成功 `0`）。 |
-| `UpdateCharMainExp` | `@nExp` `int`, `@nMoney` `int`<br />`@chcharname` `nvarchar(50)` | `LobbySvr.exe` | 累加式經驗/金幣更新：`update charmain set nExp = nExp + @nExp, nMoney = nMoney + @nMoney where chcharname = @chcharname`（累加差值而非覆寫；未篩選 `nStat`）。回傳 `SELECT @@ERROR` 結果集。 |
-| `UpdateCharMainStat` | `@nStat` `int`, `@nCharID` `int`<br />`@chcharname` `nvarchar(50)` | `LobbySvr.exe` | 角色狀態更新（含刪除連鎖副作用）：將 `charmain` 更新為 `nStat = @nStat, tDelete = getdate()`（即使 `@nStat` 傳 `0` 也會把 `tDelete` 寫成現在時間），插入一筆 `ChangeCharStatLog(chcharname, nstat, ncharid, tchange)`（時間 `getdate()`），並**刪除此角色在所有好友清單中的雙向列**（`charfriend` 中 `chcharname` 或 `chfriend` 相符的列）。1.6 LobbySvr 只在刪除角色流程以 `@nStat = 1` 呼叫。回傳 **`SELECT @@ERROR` 結果集**並 `RETURN @@ERROR`。 |
-| `UpdateCharSkill` | `@nHotKeyID0` `int`, `@nHotKeyID1` `int`<br />`@nHotKeyID2` `int`, `@nHotKeyID3` `int`<br />`@nHotKeyLVL0` `int`, `@nHotKeyLVL1` `int`<br />`@nHotKeyLVL2` `int`, `@nHotKeyLVL3` `int`<br />`@nPassiveID0` `int`, `@nPassiveID1` `int`<br />`@nPassiveID2` `int`, `@nPassiveID3` `int`<br />`@nPassiveLVL0` `int`, `@nPassiveLVL1` `int`<br />`@nPassiveLVL2` `int`, `@nPassiveLVL3` `int`<br />`@nSkillID00` `int`, `@nSkillID01` `int`<br />`@nSkillID02` `int`, `@nSkillID03` `int`<br />`@nSkillID04` `int`, `@nSkillID05` `int`<br />`@nSkillID06` `int`, `@nSkillID07` `int`<br />`@nSkillLVL00` `int`, `@nSkillLVL01` `int`<br />`@nSkillLVL02` `int`, `@nSkillLVL03` `int`<br />`@nSkillLVL04` `int`, `@nSkillLVL05` `int`<br />`@nSkillLVL06` `int`, `@nSkillLVL07` `int`<br />`@chcharname` `nvarchar(50)` | `LobbySvr.exe` | 完整技能配置更新：依 `@chcharname` 寫入 `charskill` 全部 31 個技能欄（4 個熱鍵 ID+LVL、4 個被動 ID+LVL、8 個已學技能 ID+LVL）。回傳 `SELECT @@ERROR` 結果集。（`CREATE PROCEDURE` 標頭寫作 `UpdateCharSKill`，SQL Server 排序規則不分大小寫，所以 `EXEC UpdateCharSkill` 與 `EXEC UpdateCharSKill` 都會執行到它。） |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `AddMedalFirstDay` | `@chCharName` `nvarchar(50)`, `@nMedalID` `int` | 帶有條件式全表回傳的勳章檢查程序。參數：`@chCharName nvarchar(50)`、`@nMedalID int`。在 `CharMedal` 中統計 `chCharName = @chCharName` 且 `nMedalID00`–`nMedalID09` **任一欄**等於 `@nMedalID` 的列數至 `@bTempCount`。**只有在 `@bTempCount > 0`（已擁有該勳章）時**才執行 **`select * from charmedal`**（無 `WHERE` 條件，會回傳 `CharMedal` **整張表的所有列**）；否則**不回傳任何列**。結尾的 `SELECT @bCount = @@ERROR` 只是賦值（不產生結果集），最後 `RETURN @@ERROR`。 |
+| `CharNameChangeNOSP` | `@chcharname` `nvarchar(50)` | 名稱含「改名」但實際不改名的重置程序（`CharNameChangeNOSP`）。參數：`@chcharname nvarchar(50)`。SQL 主體只有 `update charmain set nHp = 0 where chcharname = @chcharname`——**不會修改** `chcharname`。以 **`SELECT @@ERROR` 結果集** 回傳 SQL 錯誤碼，並 `RETURN @@ERROR`。 |
+| `CharNameChangeSP` | `@chcharname` `nvarchar(50)`, `@chAccount` `nvarchar(50)`<br />`@chcharnameold` `nvarchar(50)`, `@nCharID` `int` | 角色改名連動程序。參數：`@chcharname nvarchar(50)`（新名稱）、`@chAccount nvarchar(50)`（主體未使用）、`@chcharnameold nvarchar(50)`（舊名稱）、`@nCharID int`。依序更新：<br />- `charmain`：`chcharname = @chcharname, nHp = 0`（`WHERE chcharname = @chcharnameold`）<br />- `charfriend`：分別更新 `chcharname` 與 `chfriend` 兩欄<br />- `charmedal`、`charskill`、`newcharinven`：更新 `chcharname`<br />- 向 `changecharNAMElog(chcharname, chcharnameOld, ncharid, tchange)` 插入 `(新名稱, 舊名稱, @nCharID, getdate())`。<br />回傳 **`SELECT @@ERROR` 結果集** 並 `RETURN @@ERROR`（語句之間未包在明確交易中）。**不更新**日誌表或 `ClanMain` 的名稱文字欄。 |
+| `CheckCharNameChange` | `@chCharName` `nvarchar(50)`, `@chAccount` `nvarchar(50)` | 檢查角色擁有者但含 `= NULL` 語法陷阱的程序。參數：`@chCharName nvarchar(50)`、`@chAccount nvarchar(50)`。先查 `TOP 1 @chAccountTemp = chaccount FROM charmain WHERE chcharname = @chCharName`。第一分支：`IF (@chAccountTemp = @chAccount)` -> `@bCount = 0`（即使相符也設為 `0`）。第二分支：`ELSE IF (@chAccountTemp = NULL)`——在 SQL 中 `= NULL` 的結果**永遠是 UNKNOWN、不為 TRUE**——所以永遠不會走到 `@bCount = 1`。其餘走 `ELSE` 設 `@bCount = 0`。最終 **`SELECT @bCount` 一律回傳 `0`**，不受輸入或表資料影響。並執行 `RETURN @@ERROR`。 |
+| `GetExpOfAccount` | `@nExp` `nvarchar(50)` | 回傳帳號下其中一個啟用角色的經驗值（名稱雖叫 `OfAccount`，但並非加總）。參數：`@nExp nvarchar(50)`（**參數名為 `@nExp`，實際傳入的是帳號名稱字串 `chAccount`**）。執行 `SELECT TOP 1 @bCount = nexp FROM charmain WHERE chaccount = @nExp and nstat = 0`（無 `ORDER BY`，選到哪一列未排序保證）。以 **`SELECT @bCount` 結果集** 回傳（找不到時為 `NULL`），並 `RETURN @@ERROR`。 |
+| `GetIDOFCHAR` | `@chCharName` `nvarchar(50)` | 將角色名稱轉換為數值角色 ID。參數：`@chCharName nvarchar(50)`。執行 `select @bCount = ncharid from charmain where chcharname = @chCharName`（`chcharname` 為主鍵，最多一列）。以 **`SELECT @bCount` 結果集** 回傳 `nCharID`（找不到時為 `NULL`），並 `RETURN @@ERROR`。 |
+| `GetTotalNumOfChar` | —（無參數） | 計算 `CharMain` 全部列數（不限狀態）。無參數。執行 `SELECT @nCount = count(chcharname) FROM charmain`（**未篩選 `nStat`**——包含軟刪除角色）。以 **`SELECT @nCount` 結果集** 回傳並 `RETURN @@ERROR`。 |
+| `UpdateCharInven` | `@ncount` `int`, `@nItemID00` `int`<br />`@nItemID01` `int`, `@nItemID02` `int`<br />`@nItemID03` `int`, `@nItemID04` `int`<br />`@nItemID05` `int`, `@nItemID06` `int`<br />`@nItemID07` `int`, `@nItemID08` `int`<br />`@nItemID09` `int`, `@nItemID10` `int`<br />`@nItemID11` `int`, `@nItemID12` `int`<br />`@nItemID13` `int`, `@nItemID14` `int`<br />`@nItemID15` `int`, `@nItemID16` `int`<br />`@nItemID17` `int`, `@nItemID18` `int`<br />`@nItemID19` `int`, `@nItemID20` `int`<br />`@chcharname` `nvarchar(50)` | 更新部分物品欄（`ncount` 與格位 `00`–`20`）。共 23 個參數：`@ncount`、`@nItemID00`–`@nItemID20`（21 個 `INT` 物品 ID）與 `@chcharname nvarchar(50)`。依 `chcharname` 更新 `newcharinven` 的 `ncount` 和 `nitemID00`–`nitemID20`，**不會更動** `nitemID21`–`nitemID46`。回傳 **`SELECT @@ERROR` 結果集** 並 `RETURN @@ERROR`。 |
+| `UpdateCharMain` | `@nNationType` `int`, `@nSexType` `int`<br />`@nHeadType` `int`, `@nPlayRound` `int`<br />`@nPlayAlive` `int`, `@nFaceType` `int`<br />`@nHairType` `int`, `@nBodyType` `int`<br />`@nExp` `int`, `@nKillNum` `int`<br />`@nDeadNum` `int`, `@nMoney` `int`<br />`@nRank` `int`, `@nTotalRank` `int`<br />`@nRemainSkillpoint` `int`, `@nHeadShot` `int`<br />`@nFirstKill` `int`, `@nFirstDead` `int`<br />`@nDoubleKill` `int`, `@nMultiKill` `int`<br />`@nUnbelievable` `int`, `@nBombPlant` `int`<br />`@nBombDefused` `int`, `@nSuicide` `int`<br />`@nTeamKill` `int`, `@tGameTime` `int`<br />`@nStat` `int`, `@nWin` `int`<br />`@nLose` `int`, `@chcharname` `nvarchar(50)` | 批次儲存角色主要數值（依 `@chcharname` 執行 `UPDATE charmain`）。共 **30 個參數**：29 個 `INT` 參數（`@nNationType`、`@nSexType`、`@nHeadType`、`@nPlayRound`、`@nPlayAlive`、`@nFaceType`、`@nHairType`、`@nBodyType`、`@nExp`、`@nKillNum`、`@nDeadNum`、`@nMoney`、`@nRank`、`@nTotalRank`、`@nRemainSkillpoint`、各項戰鬥計數 `@nHeadShot`–`@nTeamKill`、`@tGameTime`、**`@nStat`**、`@nWin`、`@nLose`）加上 `@chcharname nvarchar(50)`。<br />**重要陷阱**：`UPDATE` 的 `SET` 清單實際只列出 **28 個欄位**並**漏掉了 `@nStat`**——因此 **`UpdateCharMain` 不會改變角色的 `nStat`**（要改 `nStat` 必須使用 `UpdateCharMainStat`）。回傳 **`SELECT @@ERROR` 結果集** 並 `RETURN @@ERROR`。 |
+| `UpdateCharMainExp` | `@nExp` `int`, `@nMoney` `int`<br />`@chcharname` `nvarchar(50)` | 以累加方式更新 EXP 與金幣。參數：`@nExp INT`、`@nMoney INT`、`@chcharname nvarchar(50)`。執行 `update charmain set nExp = nExp + @nExp, nMoney = nMoney + @nMoney where chcharname = @chcharname`（傳正數增加、負數扣減）。SQL 內未設金額上下限保護。回傳 **`SELECT @@ERROR` 結果集** 並 `RETURN @@ERROR`。 |
+| `UpdateCharMainStat` | `@nStat` `int`, `@nCharID` `int`<br />`@chcharname` `nvarchar(50)` | 更新角色狀態、寫入稽核紀錄並移除好友關係。參數：`@nStat INT`、`@nCharID INT`、`@chcharname nvarchar(50)`。依序執行（無外層交易）：<br />1. `update charmain set nStat = @nStat, tDelete = getdate() where chcharname = @chcharname`（**不論傳入哪個 `@nStat` 值都會把 `tDelete` 更新為目前時間**）。<br />2. 向 `changecharstatlog` 插入新狀態稽核列。<br />3. 分別以 `chcharname` 與 `chfriend` 兩個方向 `DELETE` `charfriend` 中與此角色相關的列（**無條件清空該角色的所有雙向好友紀錄**）。<br />回傳 **`SELECT @@ERROR` 結果集** 並 `RETURN @@ERROR`。不會修改 `nClanID`。 |
+| `UpdateCharSkill` | `@nHotKeyID0` `int`, `@nHotKeyID1` `int`<br />`@nHotKeyID2` `int`, `@nHotKeyID3` `int`<br />`@nHotKeyLVL0` `int`, `@nHotKeyLVL1` `int`<br />`@nHotKeyLVL2` `int`, `@nHotKeyLVL3` `int`<br />`@nPassiveID0` `int`, `@nPassiveID1` `int`<br />`@nPassiveID2` `int`, `@nPassiveID3` `int`<br />`@nPassiveLVL0` `int`, `@nPassiveLVL1` `int`<br />`@nPassiveLVL2` `int`, `@nPassiveLVL3` `int`<br />`@nSkillID00` `int`, `@nSkillID01` `int`<br />`@nSkillID02` `int`, `@nSkillID03` `int`<br />`@nSkillID04` `int`, `@nSkillID05` `int`<br />`@nSkillID06` `int`, `@nSkillID07` `int`<br />`@nSkillLVL00` `int`, `@nSkillLVL01` `int`<br />`@nSkillLVL02` `int`, `@nSkillLVL03` `int`<br />`@nSkillLVL04` `int`, `@nSkillLVL05` `int`<br />`@nSkillLVL06` `int`, `@nSkillLVL07` `int`<br />`@chcharname` `nvarchar(50)` | 完整技能配置更新（`UpdateCharSkill`）。共 **33 個參數**：32 個 `INT` 技能參數（`@nHotKeyID0..3`、`@nHotKeyLVL0..3`、`@nPassiveID0..3`、`@nPassiveLVL0..3`、`@nSkillID00..07`、`@nSkillLVL00..07`，合計 32 個）加上 `@chcharname nvarchar(50)`。依 `chcharname` 更新 `charSKill` 全部 **32 個**技能／快速鍵／被動欄位。回傳 **`SELECT @@ERROR` 結果集** 並 `RETURN @@ERROR`。 |
 
 ### 好友
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `GetNumOfFriend` | `@chCharName` `nvarchar(50)` | `LobbySvr.exe` | 計算某角色擁有的好友列數：`SELECT @bCount = count(nidx) FROM charfriend WHERE chCharName = @chCharName`。回傳結果集 `SELECT @bCount`（`int`——用於好友上限檢查；只計算 `chCharName` 為擁有者的單向列）。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `GetNumOfFriend` | `@chCharName` `nvarchar(50)` | 計算某角色的好友清單列數。參數：`@chCharName nvarchar(50)`。執行 `SELECT @bCount = count(nidx) FROM charfriend WHERE chCharName = @chCharName`。以 **`SELECT @bCount` 結果集** 回傳並 `RETURN @@ERROR`。 |
 
 ### 公會建立、成員狀態、加入佇列與每日維護
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `ClanDayReset` | —（無參數） | — | 公會每日維護：從 `count(*) of clanmain` 倒數到 `1` 迴圈（假設公會 ID 是連續無缺號的，若有刪除造成的缺號會配錯 ID）。對每個 ID 從 `CharRank` 讀取 `nclanid = @nReNum and nclanstat = 1` 的 `nExp`（找不到或 `NULL` 則用 `100000`），並計算 `nRank = nClanPoint 比自己高的公會數 + 1`，更新 `ClanMain.nMasterExp` 與 `nRank`。無結果集（`RETURN @@ERROR`）。 |
-| `DelClanJoinWaitCharList` | `@nCharID` `nvarchar(50)` | `LobbySvr.exe` | 將申請者從公會加入等待佇列刪除：`delete from ClanJoinWaitCharList where chcharname = @nCharID`（參數名雖叫 `@nCharID` 且型別 `nvarchar(50)`，實際比對的是角色名字欄 `chCharName`）。**不會**順便把 `CharMain.nClanStat` 從 `2` 改回 `0`（需呼叫端另外處理）。無結果集（裸 `RETURN` 回傳 `0`）。 |
-| `GetLastClanIdx` | —（無參數） | `LobbySvr.exe` | 回傳最新 `nClanID`：`SELECT top 1 @bTrue = nClanID FROM ClanMain order by nClanID desc`；若為 `NULL` 則設為 `1`。回傳結果集 `SELECT @bTrue`（目前最大公會 ID，呼叫端加 `1` 當下一個新 ID；空表時回 `1`）。 |
-| `GetNumOfClanWaitJoin` | `@nClanID` `int` | `LobbySvr.exe` | 計算某公會目前的待審核加入申請數：`SELECT @bCount = count(idx) FROM clanjoinwaitcharlist WHERE nClanID = @nClanID`。回傳結果集 `SELECT @bCount`（`int`，無申請時為 `0`）。 |
-| `MakeClanMain` | `@chCharName` `nvarchar(50)`, `@chMaName` `nvarchar(50)`<br />`@nClanID` `int`, `@nCharID` `int`<br />`@nLimitLvl` `int`, `@nSum` `int`<br />`@nNation` `int`, `@nMasterExp` `int` | `LobbySvr.exe` | 在 `ClanMain` 建立公會：先檢查 `chMasterName = @chMaName` 是否已存在（若此會長名稱已有公會則走失敗分支回 `-1`）。否則插入 `(chClanName = @chCharName [此參數實為公會名], chMasterName = @chMaName, nMasterCharID = @nCharID, tCreate = getdate(), nSum = @nSum, nLimitLevel = @nLimitLvl, nNation = @nNation, nMasterExp = @nMasterExp)`，並回傳**結果集 `SELECT @bCount`**：成功為新 `nClanID`（`int`），失敗（會長已有公會）為 `-1`。其餘欄（`nType`、`nStat` 等）取預設值 `0`。 |
-| `RollbackClan` | —（無參數） | — | 修復公會會長身分連結：從 `ClanMain` 最大 `nClanID` 倒數到 `1`；若該公會存在（`nMasterCharID is not NULL`），將會長角色的 `CharMain` 設為 `nClanID = 該公會, nClanStat = 1`，把會長從 `ClanJoinWaitCharList` 移除，並將該公會其他 `nClanStat = 1` 的非會長角色重設為 `0`（只留下會長是 `1`）。無結果集。 |
-| `SetCharClanStat` | `@nCharID` `nvarchar(50)`, `@nClanID` `int`<br />`@nClanStat` `int` | `LobbySvr.exe` | 設定角色的公會歸屬與狀態：`update charmain set nClanID = @nClanID, nClanStat = @nClanStat, tClan = getdate() where chcharname = @nCharID`（第一個參數名雖叫 `@nCharID` 型別 `nvarchar(50)`，實際傳角色名稱字串）。無結果集（裸 `RETURN` 回 `0`）。 |
-| `SetClanJoinWaitCharList` | `@chCharName` `nvarchar(50)`, `@nCharID` `int`<br />`@nClanID` `int` | `LobbySvr.exe` | 新增一筆加入公會申請：若 `@nCharID` 目前不是任何公會的會長（`clanmain` 中 `nmastercharid = @nCharID` 的筆數為 `0`），則插入 `ClanJoinWaitCharList(nclanid, ncharid, chcharname)`，並將申請者的 `CharMain` 設為 `nClanID = @nClanID`、`nClanStat = 2`（等待審核）、`tClan = getdate()`。若申請者本身是會長則安靜略過不做任何事。無結果集。 |
-| `UpdateClanMain` | `@nClanID` `int`, `@nLimitLvl` `int`<br />`@nClanPoint` `int`, `@nGridPoint` `int` | `LobbySvr.exe` | 更新公會門檻與點數：`update clanmain set nLimitLevel = @nLimitLvl, nClanPoint = @nClanPoint, nGridPoint = @nGridPoint where nClanID = @nClanID`。無結果集（裸 `RETURN` 回 `0`）。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `ClanDayReset` | —（無參數） | 每日公會會長經驗快照與公會名次更新。無參數。設 `@nReNum = count(*) FROM clanmain` 並向下遞減到 `1` 的迴圈，**直接把 `@nReNum` 當作 `nClanID`** 查詢：從 `charrank` 取 `nclanid = @nReNum AND nclanstat = 1` 的最高 `nexp` 作為 `@charexp`（若為 `NULL` 則用預設值 **`100000`**），並以 `count(nclanid) + 1`（`nclanpoint` 大於本公會的公會數 + 1）算出 `@nRank`，更新 `clanmain SET nMasterExp = @charexp, nRank = @nRank`。**無結果集**；`RETURN @@ERROR`。 |
+| `DelClanJoinWaitCharList` | `@nCharID` `nvarchar(50)` | 從公會加入等待佇列刪除申請者。參數：`@nCharID nvarchar(50)`（**參數名雖叫 `@nCharID`，但 SQL 用它比對角色名稱欄 `chcharname`**）：`delete from ClanJoinWaitCharList where chcharname = @nCharID`。**無結果集**；`RETURN @@ERROR`。本身不會重設 `CharMain.nClanStat`。 |
+| `GetLastClanIdx` | —（無參數） | 回傳 `ClanMain` 中目前最大的公會 ID。無參數。執行 `SELECT top 1 @bTrue = nClanID FROM ClanMain order by nClanID desc`；若 `@bTrue is null` 則設 `@bTrue = 1`。以 **`SELECT @bTrue` 結果集** 回傳（表空時回傳 `1`，否則回傳最大 `nClanID`），並 `RETURN @@ERROR`。 |
+| `GetNumOfClanWaitJoin` | `@nClanID` `int` | 計算某公會等待核准的加入申請數。參數：`@nClanID int`。執行 `SELECT @bCount = count(idx) FROM clanjoinwaitcharlist WHERE nClanID = @nClanID`。以 **`SELECT @bCount` 結果集** 回傳並 `RETURN @@ERROR`。 |
+| `MakeClanMain` | `@chCharName` `nvarchar(50)`, `@chMaName` `nvarchar(50)`<br />`@nClanID` `int`, `@nCharID` `int`<br />`@nLimitLvl` `int`, `@nSum` `int`<br />`@nNation` `int`, `@nMasterExp` `int` | 在 `ClanMain` 建立公會資料。共 8 個參數：`@chCharName nvarchar(50)`（**實際被當作公會名稱寫入 `chClanName`！**）、`@chMaName nvarchar(50)`（會長名稱寫入 `chMasterName`）、`@nClanID int`（**未用於 INSERT，因 `nClanID` 是自動遞增欄**）、`@nCharID int`（寫入 `nMasterCharID`）、`@nLimitLvl int`（`nLimitLevel`）、`@nSum int`（`nSum`）、`@nNation int`（`nNation`）、`@nMasterExp int`（`nMasterExp`）。<br />邏輯：若 `clanmain` 中 `chMasterName = @chMaName` 的列數 `<> 0`，直接設 `@bCount = -1`；否則 INSERT 新列並查出其 `nClanID`。以 **`SELECT @bCount` 結果集** 回傳 `nClanID` 或 `-1`，並 `RETURN @@ERROR`。**本身不更新 `CharMain`**。 |
+| `RollbackClan` | —（無參數） | 公會會長與成員歸屬修復程序。無參數。從 `ClanMain` 最大 `nClanID` 開始遞減迴圈至 `1`：查出該公會的 `@nCharID = nMasterCharID`；若不為 `NULL` 則執行：<br />1. `UPDATE CharMain SET nClanID = @nReNum, nClanStat = 1 WHERE nCharID = @nCharID`（確保會長歸屬此公會且狀態為會長）。<br />2. `DELETE FROM ClanJoinWaitCharList WHERE nCharID = @nCharID`（把會長從等待佇列移除）。<br />3. `UPDATE CharMain SET nClanStat = 0 WHERE nClanID = @nReNum AND nCharID <> @nCharID AND nClanStat = 1`（將同公會其他標記為 `nClanStat = 1` 的角色降為一般成員 `0`）。<br />**無結果集**；`RETURN @@ERROR`。 |
+| `SetCharClanStat` | `@nCharID` `nvarchar(50)`, `@nClanID` `int`<br />`@nClanStat` `int` | 設定角色的公會歸屬與公會狀態。參數：`@nCharID nvarchar(50)`（**參數名雖叫 `@nCharID`，但比對的是 `chcharname` 角色名稱欄！**）、`@nClanID int`、`@nClanStat int`。執行 `update charmain set nClanID = @nClanID, nClanStat = @nClanStat, tClan = getdate() where chcharname = @nCharID`。**無結果集**；`RETURN @@ERROR`。 |
+| `SetClanJoinWaitCharList` | `@chCharName` `nvarchar(50)`, `@nCharID` `int`<br />`@nClanID` `int` | 加入公會加入等待清單並設定申請者狀態。參數：`@chCharName nvarchar(50)`、`@nCharID int`、`@nClanID int`。先計算 `clanmain` 中 `nmastercharid = @nCharID` 的公會數 `@nmastercount`；**只有當 `@nmastercount = 0`（該角色目前不是任何公會會長）時**，才插入 `ClanJoinWaitCharList(nclanid, ncharid, chcharname)` 並更新 `charmain SET nClanID = @nClanID, nClanStat = 2, tClan = getdate() WHERE nCharID = @nCharID`。**無結果集**；`RETURN @@ERROR`。 |
+| `UpdateClanMain` | `@nClanID` `int`, `@nLimitLvl` `int`<br />`@nClanPoint` `int`, `@nGridPoint` `int` | 更新公會階級門檻與積分欄位。共 4 個參數：`@nClanID int`、`@nLimitLvl int`、`@nClanPoint int`、`@nGridPoint int`。執行 `update clanmain set nLimitLevel = @nLimitLvl, nClanPoint = @nClanPoint, nGridPoint = @nGridPoint where nClanID = @nClanID`。**不會更新** `chIntro`、`chMsg` 或 `nSum`。**無結果集**；`RETURN @@ERROR`。 |
 
 ### 排行榜與首日名次計數
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `CharRankDay` | —（無參數） | — | 每日排行重建：先 `TRUNCATE TABLE` 再重新填入三張表——`CharRank`（從 `CharMain` 全欄複製）、`CharRankExp`（`WHERE nStat=0 and nExp<>0`，排序 `nexp desc, nKillNum desc, ndeadnum asc`）、`CharRankKill`（相同篩選，排序 `nKillNum desc, nexp desc, ndeadnum asc`）。注意沒有 `TOP` 的 `INSERT ... SELECT ... ORDER BY` 不保證實體儲存順序，且此程序不負責計算 `nRank` 名次（名次由 `DayCharRankExpKill` 等更新）。無結果集（`RETURN @@ERROR`）。 |
-| `DayCharRankExpKill` | —（無參數） | — | 重算排行榜名次：寫死從 `10,000` 倒數到 `1` 的迴圈（只更新 `idx` 介於 `1`–`10000` 的列），以子查詢計算 `1 + count(nExp 更大的列數)` 更新 `CharRankExp.nRank`，以及 `1 + count(nKillNum 更大的列數)` 更新 `CharRankKill.nRank`。對每一個 idx 都跑兩次全表子查詢，成本很高。無結果集（`RETURN @@ERROR`）。 |
-| `GetExpRankOfChar` | `@nExp` `int` | — | 計算經驗值嚴格大於 `@nExp` 的角色數：`SELECT @bCount = count(chcharname) FROM charmain WHERE nExp > @nExp`（注意：**沒有篩選 `nStat = 0`**，軟刪除角色也會被算進去！）。回傳結果集 `SELECT @bCount`（比該 EXP 高的角色人數；加 `1` 即為 1-based 名次）。 |
-| `GetRankOfCharRank` | `@chCharName` `nvarchar(50)`, `@nType` `int` | `LobbySvr.exe` | 依 `@nType` 從排行表查角色名次與數值：<br />`@nType = 0`：查 EXP 榜 `charrankExp`，名次 = `count(nexp 比我大的列) + 1`；接著從 `charrankKill` 讀 `@nExp, @nKill, @nDead`（來源表交叉對調寫反了）。<br />`@nType != 0`（如 `1`）：查擊殺榜 `charrankKill`，名次 = `count(nkillnum 比我大的列) + 1`；從 `charrankExp` 讀那三個值（同樣對調）。<br />若角色不在該榜中：回傳 `@nRank = 0, @nExp = 0, @nKill = 0, @nDead = 0`。<br />回傳**固定 4 欄的單列結果集 `SELECT @nRank, @nExp, @nKill, @nDead`**。 |
-| `SetRankFirst` | `@chCharName` `nvarchar(50)`, `@nType` `int`<br />`@nNation` `int` | `LobbySvr.exe` | 維護首日/第一連霸次數計數：查 `RankFirstDayCount` 是否有 `(chCharName = @chCharName, nType = @nType, nNation = @nNation)` 的列。有則將 `nFirstDayCount` 加 `1`；沒有則**刪除該 `(nType, nNation)` 的所有舊列**，改插入一列新角色紀錄（次數 `1`）。回傳結果集 `SELECT @bCount` = 該角色目前的 `nFirstDayCount`。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `CharRankDay` | —（無參數） | 從 `CharMain` 重建三張排行快照表。無參數。步驟：<br />1. `TRUNCATE TABLE charrank` 後以 `INSERT INTO charrank (...40 欄...) SELECT ... FROM charmain` 複製所有角色（**此步未篩選 `nStat`**，包含軟刪除列）。<br />2. `TRUNCATE TABLE charrankExp` 後插入 `FROM charRank WHERE nStat = 0 AND nExp <> 0 ORDER BY nexp DESC, nKillNum DESC, ndeadnum ASC`。<br />3. `TRUNCATE TABLE charrankKill` 後插入 `FROM charRank WHERE nStat = 0 AND nExp <> 0 ORDER BY nKillNum DESC, nexp DESC, ndeadnum ASC`。<br />此程序**不會計算 `nRank` 名次數值**（名次計算由獨立的 `DayCharRankExpKill` 負責）。**無結果集**；`RETURN @@ERROR`。 |
+| `DayCharRankExpKill` | —（無參數） | 為 `CharRankExp` 與 `CharRankKill` 指派 `nRank` 名次。無參數。迴圈變數 `@nReNum` 從 **`10000` 遞減到 `1`**，並把 `@nReNum` 當作 **`idx`**：<br />以 `count(idx) + 1`（在 `charrankEXP` 中 `nexp` 嚴格大於本列 `nexp` 的列數 + 1）更新 `WHERE idx = @nReNum` 列的 `nRank`；<br />對 `charrankKill` 則以 `nKillNum` 大小同理計算更新。<br />只會更新 `idx` 介於 `1`–`10000` 的列。**無結果集**；`RETURN @@ERROR`。 |
+| `GetExpRankOfChar` | `@nExp` `int` | 計算經驗值高於指定值的「角色數」。參數：`@nExp int`（EXP 門檻值）。執行 `SELECT @bCount = count(chcharname) FROM charmain WHERE nExp > @nExp`（注意：**未篩選 `nStat = 0`**，軟刪除角色也會被計入）。以 **`SELECT @bCount` 結果集** 回傳並 `RETURN @@ERROR`。 |
+| `GetRankOfCharRank` | `@chCharName` `nvarchar(50)`, `@nType` `int` | 查詢角色在排行表中的名次與數值。參數：`@chCharName nvarchar(50)`、`@nType int`。<br />- 當 **`@nType = 0`**：檢查角色是否存在於 `charrankExp`；若存在則在 `charrankExp` 中以 `nexp` 較高列數 + 1 算出 `@nRank`，**但 `@nExp, @nKill, @nDead` 卻是從 `charrankKill` 讀取**。<br />- 當 **`@nType <> 0`**：檢查 `charrankKILL`；若存在則在 `charrankKill` 中以 `nkillnum` 計算 `@nRank`，**但 `@nExp, @nKill, @nDead` 卻從 `charrankExp` 讀取**（兩個數值來源表與名次計算表是**交叉對調**的）。<br />若角色不在所查的排行表中，四個值全設為 `0`。回傳 **4 欄結果集 `SELECT @nRank, @nExp, @nKill, @nDead`** 並 `RETURN @@ERROR`。 |
+| `SetRankFirst` | `@chCharName` `nvarchar(50)`, `@nType` `int`<br />`@nNation` `int` | 更新 `(nType, nNation)` 組合的連續第一名次數。參數：`@chCharName nvarchar(50)`、`@nType int`、`@nNation int`。若 `RankFirstDayCount` 中已有相同 `(chCharName, nType, nNation)` 的列則將 `nFirstDayCount` 加 `1`；否則刪除該 `(nType, nNation)` 的所有舊列並插入 `nFirstDayCount = 1` 的新列。最後查出更新後的 `nFirstDayCount` 至 `@bCount`，以 **`SELECT @bCount` 結果集** 回傳最新次數並 `RETURN @@ERROR`。 |
 
 ### CHN 計費 / 憑證與在線狀態掛鉤
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `HEATGAME_GET_GAMEROOM_CHN` | `@MemberID` `varchar(12)`, `@intType` `int` | `AuthSvr.exe` | 憑證/房間使用權檢查，由 **`AuthSvr.exe`** 呼叫（`AuthSvr.exe` 內有 `EXEC HEATGAME_GET_GAMEROOM_CHN '%s',%d` 字串；`authsvr.ini` 的 `[ChnCertiDB] DSN = HeatSvr` 將其導向 `heatsvr` 資料庫）。原本依 `t_certificate` 判斷（`tc_certificate = 1` 且未過期→`100`、已過期→`1`、`2`→`0`、無紀錄→`0`、特殊帳號 `'inside100'`→`200`），**但在 `SELECT @ReturnValue` 前有一句無條件的 `set @ReturnValue = 100`（註解 `--直接返回100`）把它蓋掉**。因此此版本實際上**永遠回傳 `100`**（單列結果集 `SELECT @ReturnValue`），與參數和表資料無關。 |
-| `HEATGAME_GET_REJECTED_USER` | —（無參數） | — | 從 `T_REJECT_QUEUE` 取出並移除被拒絕的使用者清單：先將去重後的 `TC_USER_ID` 選入暫存表 `##TMP_REJECT_QUEUE`，刪除 `T_REJECT_QUEUE` 中這些 ID，最後回傳 **`SELECT TC_USER_ID FROM ##TMP_REJECT_QUEUE`** 結果集（多列被拒絕的使用者 ID）。另以 `RETURN @iCount` 將剛才的去重人數作為 T-SQL 回傳值。若暫存表已存在會先 DROP。 |
-| `HEATGAME_LOGIN_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `LMSvr.exe`<br />*（同名程序也存在於其他 DB，由 DSN 預設 DB 決定執行哪份）* | `heatsvr` 版登入標記（跑在 `DSN = HeatSvr` 的連線上，例如 LMSvr 的 `[ChnLogDB]`）：在 `heatsvr.AuthLog` 找到 `@Uid` 時更新 `chConnectIP = @UIP`、`tConnect = getdate()`、**`nstat = 1`（上線中）**，找不到則插入 `nstat = 1` 的新列。包在交易中（發生錯誤 ROLLBACK）。無結果集（`RETURN @@ERROR`）。 |
-| `HEATGAME_LOGOUT_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `LMSvr.exe`<br />*（同名程序也存在於其他 DB，由 DSN 預設 DB 決定執行哪份）* | `heatsvr` 版登出標記，**附帶遊戲時間金幣獎勵**：在交易中將既有 `AuthLog` 列更新 `tdisConnect = getdate()`、**`nstat = 0`（離線）**，並計算角色獎勵：`@otm = tGametime - nPaytime`；若 `@otm > 0`，獎金 `@mny = (@otm * 1500) * (nHYstat + 1)`，加到 `CharMain.nMoney`（上限 `2,000,000,000`），並更新 `npaymony = @mny`、`npaytime = tGametime`（只限 `nstat = 0` 的角色）。若找不到 `AuthLog` 列則插入 `nstat = 0` 的列（`tConnect` 與 `tdisConnect` 都寫 `getdate()`）。無結果集。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `HEATGAME_GET_GAMEROOM_CHN` | `@MemberID` `varchar(12)`, `@intType` `int` | 結尾被無條件覆寫為常數回傳的憑證檢查程序。參數：`@MemberID varchar(12)`、`@intType int`（`@intType` 未使用）。依 `tc_user_id = @MemberID` 從 `t_certificate` 讀取 `tc_certificate` 與 `tc_room_expired_date` 並計算中間 `@ReturnValue`（`0`/`1`/`100` 等），但最後有 **`set @ReturnValue = 100` 再 `SELECT @ReturnValue`**——因此回傳的結果集**無條件恆為 `100`**。另執行 `RETURN @@ERROR` 回傳錯誤碼參數。 |
+| `HEATGAME_GET_REJECTED_USER` | —（無參數） | 從拒絕佇列取出全部不重複使用者 ID 並清空對應列。無參數。<br />1. 若全域暫存表 `##TMP_REJECT_QUEUE` 已存在則先 `DROP`。<br />2. `SELECT TC_USER_ID INTO ##TMP_REJECT_QUEUE FROM T_REJECT_QUEUE GROUP BY TC_USER_ID`，並記錄 `@iCount = @@ROWCOUNT`（不同使用者數）。<br />3. `DELETE FROM T_REJECT_QUEUE WHERE TC_USER_ID IN (SELECT TC_USER_ID FROM ##TMP_REJECT_QUEUE)`。<br />4. `SELECT TC_USER_ID FROM ##TMP_REJECT_QUEUE` 回傳**使用者 ID 結果集**。<br />5. **`RETURN @iCount`**——程序的 `RETURN` 值是**取出的人數**（不是 `@@ERROR`）。 |
+| `HEATGAME_LOGIN_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `heatsvr` 在線標記程序。參數：`@Uid varchar(12)`、`@UIP varchar(16)`、`@server int`（`@server` 在此版本 SQL 主體中未使用）。在交易中（`SET NOCOUNT ON`）以 `READUNCOMMITTED` 檢查 `AuthLog` 是否有 `chAccount = @uid`：有則更新 `chConnectIP = @uip, tConnect = getdate(), nstat = 1`；無則插入 `(chAccount, chConnectIP, tConnect, nstat = 1)`。依 `@@Error` 提交或回滾。**無結果集**；`RETURN @@ERROR`。 |
+| `HEATGAME_LOGOUT_CHN` | `@Uid` `varchar(12)`, `@UIP` `varchar(16)`<br />`@server` `int` | `heatsvr` 離線標記與遊戲時間發獎程序。參數：`@Uid varchar(12)`、`@UIP varchar(16)`、`@server int`（未使用）。在交易中：<br />- 若 `AuthLog` 存在 `chAccount = @uid`：更新 `chConnectIP = @uip, tdisConnect = getdate(), nstat = 0`；接著從 `charmain`（條件 `chAccount = @uid and nstat = 0`）讀取 `@otm = tGametime - nPaytime` 與 `@hystat = nhystat`。若 `@otm > 0`，計算獎金 `@mny = (@otm * 1500) * (@hystat + 1)`，更新 `nMoney` 為 `MIN(nMoney + @mny, 2000000000)`（以 `CASE` 實作 20 億上限），並更新 `npaymony = @mny`、`npaytime = tGametime`。<br />- 若 `AuthLog` 無此帳號：插入一筆 `tConnect` 與 `tdisConnect` 皆為 `getdate()`、`nstat = 0` 的新列。<br />依 `@@Error` 提交或回滾。**無結果集**；`RETURN @@ERROR`。 |
 
 ### 啟動清理與封存維護
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `DeleteCharWeekly` | —（無參數） | — | 每週清除軟刪除角色（**沒有**明確交易包住整段程序）：先把 `nstat = 1 and tdelete = 0` 的列補上 `tdelete = getdate()`，再把 `nstat = 1` 且 `tdelete` 距今超過 7 天（`datediff(day, tdelete, getdate()) > 7`）的角色資料依序寫入 `CharMainLog`、`CharInvenLog`（含全部 `nitemID00`–`nitemID46` 與 `ncount`）、`CharMedalLog`（程式寫作 `charmedallog`）與 `CharSkillLog`（`tdeletelog = getdate()`），最後從來源表 `charskill`、`charmedal`、`newcharinven`、`charmain` 執行 `DELETE` 實體刪除。不回傳 `SELECT` 結果集（`RETURN @@ERROR`）。2014 備份中這四張 `*Log` 封存表各有 779 筆（剛好對應 779 名被封存的已刪除角色）。因無完整交易保護，在其他資料集上若中途出錯可能造成部分封存或刪除已生效。 |
-| `idxreset` | —（無參數） | —<br />*（同名程序也存在於其他 DB，由 DSN 預設 DB 決定執行哪份）* | `heatsvr` 版 `idxreset`：從 `charmain` 筆數倒數到 `1`，對 `charmain WHERE ncharid = 計數器` 找得到的角色，把 `newcharinven.nCharID`、`charmedal.nCharID`、`charskill.nCharID` 設成該迴圈計數值。注意它寫入的是迴圈計數（`1`..`N`）而非角色原本的 `nCharID`——屬舊版維修腳本。無結果集。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `DeleteCharWeekly` | —（無參數） | 清除已過 7 天緩衝期的軟刪除角色（無參數、未包在明確外層交易中、無結果集、`RETURN @@ERROR`）：<br />1. `update charmain set tdelete = getdate() where nstat = 1 and tdelete = 0`。<br />2. 針對 `nstat = 1 AND datediff(day, tdelete, getdate()) > '7 '` 的角色，複製到 4 張封存表（`tdeletelog` 寫入 `getdate()`）：`charmainlog`（INSERT 明列 39 欄，**未含 `tDelete`**）、`charinvenlog`（全部 47 格物品欄與 `ncount`）、`charmedallog`（10 格勳章欄與 `ncount`）、`charskilllog`（全部技能／快速鍵／被動欄）。<br />3. 依 `nCharID` 符合條件刪除 **`charskill`、`charmedal`、`newcharinven`、`charmain`** 中的列（此程序本身**不會刪除** `charfriend` 或更新 `clanmain`）。 |
+| `idxreset` | —（無參數） | 將子表的 `nCharID` 對齊到角色名稱對應的編號。無參數。迴圈從 `count(*) FROM charmain` 遞減到 `1`，依 `ncharid = @nReNum` 從 `charmain` 查出 `@chcharname`，再更新 `newcharinven`、`charmedal`、`charskill` 三張子表中 `chcharname` 相符列的 `nCharID = @nReNum`。此邏輯假設 `CharMain.nCharID` 密集覆蓋 `1..count(*)`。**無結果集**；`RETURN @@ERROR`。 |
 
 ### 韓版舊制 / 暫存匯入 / 特殊用途工具
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `AppedCertificate` | `@AID` `int`, `@CERTIFICATE` `int`<br />`@ID` `varchar(25)` | — | 純新增輔助程序（`AppedCertificate` 為 AddCertificate 的拼字變體）：執行 `INSERT INTO t_certificate(tc_aid, tc_certificate, tc_user_id) VALUES(@AID, @CERTIFICATE, @ID)`，`tc_room_expired_date` 留為 `NULL`。無 `SELECT` 結果集，也無 `RETURN`（預設回 `0`）。 |
-| `GetCertificate` | `@ID` `varchar(25)` | — | 憑證查詢：`SELECT tc_certificate FROM t_certificate WHERE tc_user_id = @ID`。回傳含 `tc_certificate` 的結果集（`int`：備份中皆為 `1`）；查無此帳號時回空結果集。 |
-| `GetCertificate_test` | `@ID` `varchar(25)` | — | `GetCertificate` 的測試版：`SELECT tc_certificate FROM t_certificate_test WHERE tc_user_id = @ID`。引用的表 `t_certificate_test` **不存在**於 2014 `heatsvr` 備份中——對此備份執行會報「Invalid object name 't_certificate_test'」錯誤。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `AppedCertificate` | `@AID` `int`, `@CERTIFICATE` `int`<br />`@ID` `varchar(25)` | 向 `t_certificate` 插入一列。參數：`@AID int`、`@CERTIFICATE int`、`@ID varchar(25)`。SQL 主體只有 `INSERT INTO t_certificate(tc_aid, tc_certificate, tc_user_id) VALUES(@AID, @CERTIFICATE, @ID)`（未含 `tc_room_expired_date`）。**無結果集**；無明確 `RETURN` 語句（正常完成時隱含回傳 `0`）。 |
+| `GetCertificate` | `@ID` `varchar(25)` | 查詢憑證代碼。參數：`@ID varchar(25)`。執行 `SELECT tc_certificate FROM t_certificate WHERE tc_user_id = @ID`。回傳 **`tc_certificate` 單欄結果集**（例如 `1` = 已認證、`2` = 被拒絕；查無此使用者則為空結果集）。無明確 `RETURN`（正常執行隱含回傳 `0`）。 |
+| `GetCertificate_test` | `@ID` `varchar(25)` | `GetCertificate` 的測試版本，改查表 **`t_certificate_test`**。參數：`@ID varchar(25)`。執行 `SELECT tc_certificate FROM t_certificate_test WHERE tc_user_id = @ID`（回傳結果集，隱含回傳 `0`）。`t_certificate_test` **不在 `db/*_2014.bak` 的資料表清單中**，未建立該表時呼叫會發生物件無效錯誤。 |
 
-## heatsvrlog — 遊戲預存程序（7 個）
+## heatsvrlog — 使用者預存程序（7 個）
 
 ### 稽核日誌寫入與房間日誌
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `GetIdxOfGame` | `@chRoomName` `nvarchar(50)`, `@nRoomID` `int`<br />`@nRound` `int`, `@nType` `int`<br />`@nMode` `int`, `@nUser` `int`<br />`@nMaxUser` `int`, `@nMapID` `int`<br />`@nMission` `int`, `@nMaxKill` `int`<br />`@nLimitLevel` `int` | `LobbySvr.exe` | 將新開局的房間紀錄插入 `GameRoomLog`（`chRoomName`、`tStartTime = GETDATE()` 與各項房間參數）。名稱雖叫 `GetIdxOfGame`，但查詢剛插入 `nIdx` 的那句 `SELECT TOP 1 ...` **已被註解掉**——改為寫死 `@bCount = 1` 再 `SELECT @bCount`，所以回傳的是**固定值 `1`** 的結果集，而非新列的 `nIdx`！ |
-| `SetCheatCharLogSP` | `@chCharName` `nvarchar(50)`, `@nType` `int`<br />`@nCharID` `int`, `@nRoomID` `int`<br />`@nLobbyID` `int`, `@nResv` `int` | `LobbySvr.exe` | 將外掛回報寫入 `CheatCharLog(chCharName, tTime = GETDATE(), nType, nCharID, nRoomID, nLobbyID)`。注意參數 `@nResv` **有被接收但 INSERT 未寫入它**（`nResv` 欄會用預設值 `0`）。回傳結果集 `SELECT @bCount`（`@bCount = @@ERROR`，成功為 `0`）。 |
-| `SetClanGameLog` | `@nGSID` `int`, `@nAlpaClanID` `int`<br />`@nBetaClanID` `int`, `@nStat` `int`<br />`@nNoManer` `int`, `@nHostMC` `int`<br />`@nGuestMC` `int`, `@nHostKN` `int`<br />`@nGuestKN` `int`, `@nHostDN` `int`<br />`@nGuestDN` `int`, `@nDeuce` `int`<br />`@nWinClan` `int` | `LobbySvr.exe` | 將公會戰結算寫入 `ClanGameLog`（13 個 `@n...` 參數對應各自欄位，外加 `tTime = GetDate()`）。表上那組含 13 個欄位的超寬複合主鍵因含 identity `idx` 不會自己撞鍵。無結果集（`RETURN @@ERROR`）。 |
-| `SetGameLog` | `@chCharName` `nvarchar(50)`, `@nRoomID` `int`<br />`@nGameIdx` `int`, `@nTeam` `int`<br />`@nGetExp` `int`, `@nGetMoney` `int`<br />`@nGetKill` `int`, `@nGetDead` `int`<br />`@nGetWin` `int`, `@nGetLose` `int`<br />`@nHeadShot` `int`, `@nFirstKill` `int`<br />`@nFirstDead` `int`, `@nDoubleKill` `int`<br />`@nMultiKill` `int`, `@nUnbelievable` `int`<br />`@nBombPlant` `int`, `@nBombDefused` `int`<br />`@nSuicide` `int`, `@nTeamKill` `int`<br />`@nCharID` `int`, `@tGameTime` `int`<br />`@nPlayAlive` `int` | `LobbySvr.exe` | 將某角色的一場對局結果寫入 `GameLog`（`chCharName`、`tTime = GETDATE()`、房間/場次/隊伍/經驗/金幣/擊殺/死亡/勝敗計數、各項戰鬥細項計數、`nCharID`、`tGameTime`、`nPlayAlive`）。回傳結果集 `SELECT @bCount`（值為 `@bCount = @@ERROR`——成功時回 `0`，出錯時回 SQL 錯誤碼）。 |
-| `SetGenItemLog` | `@chRoomName` `nvarchar(50)`, `@nItemID` `int`<br />`@nMapID` `int` | `LobbySvr.exe` | 將隨機物品生成寫入 `GenItemLog`——但參數對應很特別：`INSERT INTO GENITEMLOG(chCharName, tCreateTime, nItemID, nMapID) VALUES(@chRoomName, GETDATE(), @nItemID, @nMapID)`（第一個參數 `@chRoomName` 被寫進 `chCharName` 欄；`nCharID` 欄沒寫入而取預設 `-1`）。回傳結果集 `SELECT @bCount`（`@@ERROR`——成功為 `0`）。 |
-| `SetItemLogSP` | `@chCharName` `nvarchar(50)`, `@nItemID` `int`<br />`@nCharID` `int`, `@nResv` `int` | `LobbySvr.exe` | 將物品交易紀錄寫入 `SelItemLog(chCharName, tTime = GETDATE(), nItemID, nCharID, nResv)`（高價物品買賣稽核——LobbySvr 在開啟 `nLogStat` 時對單價 > `200,000` 金幣的物品呼叫，`nResv = 1` 買入、`0` 賣出）。回傳結果集 `SELECT @bCount`（`@@ERROR` → 成功為 `0`）。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `GetIdxOfGame` | `@chRoomName` `nvarchar(50)`, `@nRoomID` `int`<br />`@nRound` `int`, `@nType` `int`<br />`@nMode` `int`, `@nUser` `int`<br />`@nMaxUser` `int`, `@nMapID` `int`<br />`@nMission` `int`, `@nMaxKill` `int`<br />`@nLimitLevel` `int` | 記錄遊戲房間開始。共 11 個參數：`@chRoomName nvarchar(50)`，以及 `@nRoomID`、`@nRound`、`@nType`、`@nMode`、`@nUser`、`@nMaxUser`、`@nMapID`、`@nMission`、`@nMaxKill`、`@nLimitLevel`（皆為 `INT`）。向 `GAMEROOMLOG` 插入列（`tStartTime = GETDATE()`，其餘取參數）。最後一句是 `SELECT @bCount = 1`——在 T-SQL 中這是**變數賦值、不會產生結果集**——接著 **`RETURN @@ERROR`**。因此呼叫端**拿不到結果集**（也無法由此程序取得新列的 `nIdx`），只能從 `RETURN` 值取得 SQL 錯誤碼（正常為 `0`）。 |
+| `SetCheatCharLogSP` | `@chCharName` `nvarchar(50)`, `@nType` `int`<br />`@nCharID` `int`, `@nRoomID` `int`<br />`@nLobbyID` `int`, `@nResv` `int` | 插入外掛日誌列。共 6 個參數：`@chCharName nvarchar(50)` 與 `@nType`、`@nCharID`、`@nRoomID`、`@nLobbyID`、`@nResv`（後 5 個為 `INT`）。執行 `INSERT INTO CheatCharLOG(chCharName, tTime, nType, nCharID, nRoomID, nLobbyID)`（`tTime = GETDATE()`）。`@nResv` **未寫入**（套用欄位預設值），而 `nCharID` **有寫入**。接著的 `SELECT @bCount = @@ERROR` **僅是賦值、不產生結果集**，最後 `RETURN @@ERROR`。注意 `@@ERROR` 會反映最後一句賦值語句的執行狀態，因此正常執行時 `RETURN` 值為 `0`。 |
+| `SetClanGameLog` | `@nGSID` `int`, `@nAlpaClanID` `int`<br />`@nBetaClanID` `int`, `@nStat` `int`<br />`@nNoManer` `int`, `@nHostMC` `int`<br />`@nGuestMC` `int`, `@nHostKN` `int`<br />`@nGuestKN` `int`, `@nHostDN` `int`<br />`@nGuestDN` `int`, `@nDeuce` `int`<br />`@nWinClan` `int` | 插入一筆公會戰結果紀錄。共 13 個 `INT` 參數：`@nGSID`、`@nAlpaClanID`、`@nBetaClanID`、`@nStat`、`@nNoManer`、`@nHostMC`、`@nGuestMC`、`@nHostKN`、`@nGuestKN`、`@nHostDN`、`@nGuestDN`、`@nDeuce`、`@nWinClan`。依相同順序寫入 `CLANGAMELOG` 13 個對應欄，並寫入 `tTime = GetDate()`。**無結果集**；`RETURN @@ERROR`。 |
+| `SetGameLog` | `@chCharName` `nvarchar(50)`, `@nRoomID` `int`<br />`@nGameIdx` `int`, `@nTeam` `int`<br />`@nGetExp` `int`, `@nGetMoney` `int`<br />`@nGetKill` `int`, `@nGetDead` `int`<br />`@nGetWin` `int`, `@nGetLose` `int`<br />`@nHeadShot` `int`, `@nFirstKill` `int`<br />`@nFirstDead` `int`, `@nDoubleKill` `int`<br />`@nMultiKill` `int`, `@nUnbelievable` `int`<br />`@nBombPlant` `int`, `@nBombDefused` `int`<br />`@nSuicide` `int`, `@nTeamKill` `int`<br />`@nCharID` `int`, `@tGameTime` `int`<br />`@nPlayAlive` `int` | 向 `GameLog` 插入一筆角色對局結算紀錄。參數：`@chCharName nvarchar(50)` 加上對應 `nRoomID`–`nPlayAlive` 的整數參數（完整名稱與順序見 Parameters 欄），寫入全部對應欄並以 `GETDATE()` 設定 `tTime`。結尾的 `SELECT @bCount = @@ERROR` 為賦值（無結果集），並執行 `RETURN @@ERROR`。 |
+| `SetGenItemLog` | `@chRoomName` `nvarchar(50)`, `@nItemID` `int`<br />`@nMapID` `int` | 插入隨機生成物品紀錄，且欄位對應特殊。參數（3 個）：`@chRoomName nvarchar(50)`、`@nItemID INT`、`@nMapID INT`。執行 `INSERT INTO GENITEMLOG(chCharName, tCreateTime, nItemID, nMapID) VALUES (@chRoomName, GETDATE(), @nItemID, @nMapID)`——**把房間名稱 `@chRoomName` 寫進 `chCharName` 欄**。最後執行 `SELECT @bCount`（**直接 SELECT 一個從未賦值的變數**，因此會回傳**單欄且值為 `NULL` 的結果集**），再 `RETURN @@ERROR`。`nCharID` 未列入 INSERT（套用預設值）。 |
+| `SetItemLogSP` | `@chCharName` `nvarchar(50)`, `@nItemID` `int`<br />`@nCharID` `int`, `@nResv` `int` | 向 `SelItemLog` 插入物品交易紀錄。參數（4 個）：`@chCharName nvarchar(50)`、`@nItemID INT`、`@nCharID INT`、`@nResv INT`（`nResv`：`1` = 購買、`0` = 出售）。插入 `chCharName`、`tTime = GETDATE()`、`nItemID`、`nCharID`、`nResv` 五欄。結尾 `SELECT @bCount = @@ERROR` 為賦值（**無結果集**），並 `RETURN @@ERROR`（成功時為 `0`）。 |
 
 ### 啟動清理與封存維護
 
-| 預存程序 | 參數（`名稱` 型別） | 含 `EXEC` 字串的二進位檔 | 行為、結果集與回傳值 |
-| --- | --- | --- | --- |
-| `idxreset` | —（無參數） | —<br />*（同名程序也存在於其他 DB，由 DSN 預設 DB 決定執行哪份）* | `heatsvrlog` 版 `idxreset`：從 `count(*) of heatsvr.dbo.charmain` 倒數到 `1`，用 `ncharid = 計數器` 去 `heatsvr.dbo.charmain`（**跨資料庫查 `heatsvr`**）找角色名，再將 `GameLog` 中 `chCharName` 相符的列更新 `nCharID = 計數器`。只修 `GameLog` 一張表。無結果集。 |
+| 預存程序 | 參數（名稱 型別） | 行為、結果集與回傳值 |
+| --- | --- | --- |
+| `idxreset` | —（無參數） | 跨資料庫同步 `GameLog.nCharID`。無參數。迴圈從 **`heatsvr.dbo.charmain`**（跨庫三節名稱引用）的 `count(*)` 遞減到 `1`，依 `ncharid = @nReNum` 從 `heatsvr.dbo.charmain` 查出角色名稱 `@chcharname`，再執行 `UPDATE GameLog SET nCharID = @nReNum WHERE chcharname = @chcharname`（更新本庫 `heatsvrlog.GameLog`）。需要與 `heatsvr` 位於同一個 SQL Server 執行個體。**無結果集**；`RETURN @@ERROR`。 |
 
-## upgradesvr — 0 個遊戲預存程序
+## upgradesvr — 0 個使用者預存程序
 
-`upgradesvr` 在還原的資料庫中沒有任何使用者預存程序（只有各庫共有的 31 個 Microsoft `dt_*` IDE 原始檔控制程序，本頁一律省略）。`UpgradeSvr.exe` 直接對 `FileFtp`、`FileVerIndex`、`FileVersion` 與 `delfileversion` 執行 inline `SELECT`。
+`upgradesvr` 在資料庫目錄中沒有定義任何使用者預存程序（只有各庫都有的 31 個微軟標準 `dt_*` 設計工具程序）。對 `FileFtp`、`FileVerIndex` 與 `FileVersion` 的資料操作全部以直接 SQL `SELECT`/`INSERT`/`UPDATE` 語句進行，而非透過預存程序。

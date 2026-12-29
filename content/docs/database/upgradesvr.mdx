@@ -1,142 +1,117 @@
 ---
 title: "upgradesvr Tables"
-description: "`upgradesvr` patcher database: FileFtp, FileVerIndex, FileVersion, Test and missing delfileversion."
+description: "`upgradesvr` database: FileFtp, FileVerIndex, FileVersion, Test and delfileversion."
 ---
 
 <Callout type="warn" title="Version note">
 
-This section is based on the 1.6 server side leaked in 2004 (1.6-based analysis). Column definitions and row data come from restoring the SQL Server 2014 backups in `db/*_2014.bak` of a 1.6 deployment and scripting them out, cross-checked against the 1.6 server binaries via REA. 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
+This section documents the SQL Server databases of a **1.6-based analysis** (from the 2004 server-side version). Table and stored procedure definitions come from restoring `db/authsvr_2014.bak`, `db/heatsvr_2014.bak`, `db/heatsvrlog_2014.bak` and `db/upgradesvr_2014.bak` (SQL Server 2014 backups, internal version `782`) and exporting their metadata and DDL. Possible column values come from stored procedure SQL bodies, schema defaults, extended properties and domain code values. **Live row contents and row counts from the database are intentionally excluded.** Version 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
 
 </Callout>
 
-`upgradesvr` backs the `UpgradeSvr` patch server (TCP port `10001`). Four user tables exist in `db/upgradesvr_2014.bak` (`FileFtp`, `FileVerIndex`, `FileVersion`, `Test`), and there are **0 stored procedures** — `UpgradeSvr.exe` uses inline `SELECT` queries over ODBC.
+`upgradesvr` is the patch-manifest and version-mapping database in `db/upgradesvr_2014.bak`. It has **4 user tables** (`FileFtp`, `FileVerIndex`, `FileVersion`, `Test`) and **0 stored procedures** — all reads and updates of its data are direct SQL statements against these tables.
 
-## How `UpgradeSvr` Uses These Tables (REA-verified flow)
+### How the Patch Tables Relate to Each Other
 
-All behaviors below were verified in `UpgradeSvr.exe` via REA Ghidra decompilation (`FUN_004082d3` startup loader, `FUN_00406...` version-check handler at `0x406911`, `FUN_00407d49`/`FUN_00407db4` version lookups, `FUN_00407450` update-list builder, `FUN_00408573` delete-list builder).
+The patch data model separates version labels, numeric patch steps, download mirrors and file manifests:
 
-### Startup loading (ODBC DSN `UpgradeSvr`)
+1. **`FileVerIndex` (version label → numeric step):**
+   - `chVer` (`varchar(32)`): human/client-facing version label string (matched by exact string comparison).
+   - `nVer` (`int`): numeric patch step number associated with that label. Multiple labels may map to the same numeric `nVer`.
+   - `nBadVer` (`int`, default `0`): step-mode flag — `0` allows applying all manifest steps with `nVer` above the current `nVer` in one pass; non-zero indicates an intermediate version that must advance one step at a time (`nVer + 1`).
+2. **`FileVersion` (file manifest per step `nVer`):**
+   - `nVer` links each manifest entry to `FileVerIndex.nVer` (entries are selected by numeric `nVer` thresholds, not by primary-key `idx`).
+   - **Loose-file entries (`nType = 0`):** `chFileName` and `chFileFolder` give the download source name and folder; `chFileNameEx` and `chFileFolderEx` give the target file name and folder relative to the client root; `chRezName` is `'none'` (no `.rez` archive involved).
+   - **`.rez` archive entries (`nType = 1`):** `chRezName` names the target `.rez` archive and `chRezFolder` its relative folder on the client; `chFileNameEx` and `chFileFolderEx` give the file's name and path *inside* that `.rez` archive.
+   - `chFileSize` (`varchar(32)`): file size expressed as a string of digits.
+   - `nComp` (`int`): manifest handling/compression flag (`0` standard entry, `1` cabinet/pre-packaged style entry).
+3. **`FileFtp` (download mirror endpoints):** `chFtpAddr` (host/IP), `nFtpPort` (FTP port), `chFtpUserID` and `chFtpUserPW` (plain-text download account credentials). Because credentials are plain-text columns, only unprivileged read-only FTP accounts should be used.
+4. **`delfileversion` (file removal manifest — not present in `db/upgradesvr_2014.bak`):** referenced by a `SELECT` query with the same column names as `FileVersion` (`nver` plus the nine manifest columns), describing which file entries belong to the deletion manifest for a patch step. See its dedicated section at the bottom of this page.
 
-`UpgradeSvr.exe` connects with `DSN=UpgradeSvr;UID=UpgradeSvr;PWD=%s` (password read from ini) and opens 10 ODBC connections (`FUN_004082d3` loop `0..9`). It then loads:
-
-| Table queried | SQL string in binary | Startup behavior on failure | In-memory storage |
-| --- | --- | --- | --- |
-| `FILEVERINDEX` (`FileVerIndex`) | `SELECT chVer,nVer,nBadVer FROM FILEVERINDEX` | **Fatal** — startup aborts (`FUN_004082d3` returns `0`). | Fixed array capacity `100` (`0x644` bytes allocation: count + `100 × 16` bytes). Each entry stores `chVer` string and ints `nVer` and `nBadVer`. |
-| `fileftp` (`FileFtp`) | `SELECT chFtpAddr,nFtpPort,chFtpUserID,chFtpUserPW FROM fileftp` | Loaded into FTP list (used round-robin). | Record stride `0x14` (20 bytes): `chFtpAddr` (`+4`), `nFtpPort` (`+8`), `chFtpUserID` (`+0xc`), `chFtpUserPW` (`+0x10`). |
-| `fileversion` (`FileVersion`) | `SELECT nver, chFileName, chFileFolder, chFileNameEx, chFileFolderEx, chRezName, chRezFolder, chFileSize, nComp, nType FROM fileversion` | Loaded into file manifest array. | Record stride `0x2c` (44 bytes): `nVer`, string fields `chFileName`..`chFileSize` (converted via `MultiByteToWideChar` when sent) and ints `nComp` (`+0x24`), `nType` (`+0x28`). |
-| `delfileversion` | `SELECT nver, ... FROM delfileversion` (same 10 columns) | **Non-fatal** — `FUN_00401de8` returns an empty array (count `0`) if query fails. | Same `0x2c` record layout in 5,000-row array (`0x35b64` bytes allocation). |
-
-### Version check (launcher request with `chVersion` → reply `0x301a`)
-
-`UpgradeSvr.exe` looks up the launcher-supplied `chVersion` string in the `FileVerIndex` (`chVer`) list using exact `_strcmp` (`FUN_00407d49` returns `nVer`, `-1` if not found; `FUN_00407db4` returns `nBadVer`, `0` if not found), and also compares `chVersion` against `upgradesvr.ini` `[Server] Version` (`Ver_Chn_1.6.7` in shipped ini) with `wcscmp` (`FUN_0040a235`). It returns one of four `0x301a` reply branches:
-
-| Condition (checked in order) | `0x301a` `nResult` | Other reply fields | Patch mode selected |
-| --- | --- | --- | --- |
-| `chVersion` == `upgradesvr.ini` `[Server] Version` | `0` | `chVersion` = ini `Version`, FTP info (`chFtpAddr`, `nFtpPort`, `chFtpUserID`, `chFtpUserPW`), `nListNum` = count of `FileVersion` rows with `nVer > clientNVer`, `chTodayMessageFile` = ini `[TodayMessage] TMessage` (does **not** include `nListDelNum` or `nHttpType` in this branch) | Client already matches the configured target version string. |
-| `chVersion` not found in `FileVerIndex` (`clientNVer == -1`) | `2` | `nReason` = `0x33` (51); nothing else | Rejected — unknown/unrecognized version string. |
-| Found in `FileVerIndex` and `nBadVer` == `0` | `1` | `chVersion` = ini `Version`, FTP info, `nListNum` = count of `FileVersion` with `nVer > clientNVer`, `nListDelNum` = count of `delfileversion` with `nVer > clientNVer` (via `FUN_00407f13`), `chTodayMessageFile`, `nHttpType` (ini `[Server] nHttpType`, default `0`) | **Direct / cumulative patch**: all file changes and deletions from versions newer than client's `nVer` are applied in one go. |
-| Found in `FileVerIndex` and `nBadVer` != `0` | `1` | Target `chVersion` sent back is changed to `chVer` of row with **`nVer == clientNVer + 1`** (via `FUN_00407e1e`), `nListNum` / `nListDelNum` only count that next step's rows; session flag `+0xb8` set to `1` | **Single-step (incremental) patch**: client must patch only to `nVer + 1` first and repeat. `nBadVer` is therefore a **"force step-by-step update" marker for broken/incomplete intermediate versions**, not a ban flag. |
-
-### Streaming file lists (`0x301c` updates and `0x3021` deletions)
-
-After `0x301a` replies `nResult = 1` (or `0` in the exact-version branch which still sets `nListNum`), the server streams manifest rows one packet per step (`nEnd = 1` on the last remaining item):
-- **`0x301c` update list** (`FUN_00407450`, from `fileversion` array): sends `chFileName`, `chFileFolder`, `chFileNameEx`, `chFileFolderEx`, `chRezName`, `chRezFolder`, `chFileSize` (string), `nComp` (int), `nType` (int), `nEnd`. Direct mode sends rows with `record.nVer > clientNVer`; single-step mode (`+0xb8 == 1`) sends rows with `record.nVer == clientNVer + 1`.
-- **`0x3021` delete list** (`FUN_00408573`, from `delfileversion` array): sends `chFileName`, `chFileFolder`, `chFileNameEx`, `chFileFolderEx`, `chRezName`, `chRezFolder`, then record field `+0x24` (`nComp` value) under packet key **`nFolder`** (literal UTF-16 string `nFolder` at `0x423864`), `nType`, `nEnd`. It does **not** send `chFileSize`.
-
-### `FileFtp` round-robin selection
-
-`FileFtp` rows are picked round-robin by `FUN_00407ea7`: a server counter at `+0x3c0` is incremented on every `0x301a` reply and wraps to `0` once it reaches `FileFtp` row count. With multiple rows in `FileFtp`, consecutive clients get different FTP mirrors; with the single row in the 2014 backup it always selects that row.
-
-## Tables in the 2014 Backup
+## Tables Defined in `db/upgradesvr_2014.bak`
 
 ### FileFtp
 
-Patch download server (FTP) endpoints table. Loaded at startup by `UpgradeSvr.exe` (`SELECT chFtpAddr, nFtpPort, chFtpUserID, chFtpUserPW FROM fileftp`) and used as a pool of mirrors: on each version-check response (`0x301a`), UpgradeSvr advances a round-robin index (`FUN_00407ea7`: increments `+0x3c0`, wraps to `0` when `>= count`) and sends that row's address, port, user ID and password to the launcher.
+Patch download endpoint (FTP server) table. Stores FTP host/IP (`chFtpAddr`), port (`nFtpPort`), login user (`chFtpUserID`) and password (`chFtpUserPW`) used to supply patch download mirrors.
 
-- Because `chFtpUserID` and `chFtpUserPW` are sent to every client in plaintext over `0x301a`, FTP credentials here must be unprivileged read-only download credentials. Backup password is not reproduced in these docs.
+- Because `chFtpUserID` and `chFtpUserPW` are plain-text credential columns intended for read-only download access, only unprivileged read-only FTP accounts should be stored here (real passwords are intentionally not reproduced in this reference).
 
-- **Columns:** 5 | **Rows in 2014 backup:** 1
-- **Declared primary key:** `idx`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `UpgradeSvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+- **Columns:** 5
+- **Declared primary key:** `idx` (`PK_FileFtp`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` row ID and primary key. `UpgradeSvr.exe` loads rows into an array and serves them in round-robin order (`GetNextFtpIdx` cycles `0..count-1`). |
-| `chFtpAddr` | `varchar(32)` | NULL | — | — | FTP server host/IP address (`varchar(32)`, nullable). Sent to launcher in `0x301a` as `chFtpAddr` for patch file downloads. |
-| `nFtpPort` | `int` | NULL | — | — | FTP server port (`int`, nullable). Standard FTP is `21` (check deployed value; sent as integer `nFtpPort` in `0x301a`). |
-| `chFtpUserID` | `varchar(32)` | NULL | — | — | FTP login username (`varchar(32)`, nullable). Sent in plaintext to client in `0x301a` (`chFtpUserID`). |
-| `chFtpUserPW` | `varchar(32)` | NULL | — | — | FTP login password (`varchar(32)`, nullable). Plaintext credential sent verbatim to clients in `0x301a` (`chFtpUserPW`) — use a read-only patch account only (actual value omitted from docs). |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | FTP endpoint row ID (`idx`, `int IDENTITY(1,1)`): auto-increment primary key identifying each FTP download endpoint entry. |
+| `chFtpAddr` | `varchar(32)` | NULL | — | — | Patch download server address (`chFtpAddr`, `varchar(32)`): hostname or IP address of an FTP patch mirror. |
+| `nFtpPort` | `int` | NULL | — | — | FTP server port (`nFtpPort`, `int`): TCP port number of the FTP download service (conventional FTP port is `21`). |
+| `chFtpUserID` | `varchar(32)` | NULL | — | — | FTP username (`chFtpUserID`, `varchar(32)`): login user name for the patch download FTP account (plain-text field). |
+| `chFtpUserPW` | `varchar(32)` | NULL | — | — | FTP password (`chFtpUserPW`, `varchar(32)`): plain-text login password field for the download account. Should only hold a low-privilege read-only account. |
 
 ### FileVerIndex
 
-Client version index / known-versions table. Loaded at startup by `UpgradeSvr.exe` (`SELECT chVer, nVer, nBadVer FROM FILEVERINDEX`); if this query fails, UpgradeSvr startup fails (`FUN_004082d3` returns `0`). Maps client version label strings (`chVer`, e.g. `Ver_Chn_1.6.6`) to numeric patch step `nVer` and step-mode flag `nBadVer`.
+Version-index mapping table. Maps version label strings (`chVer`) to numeric patch step indices (`nVer`) and carries the step-mode flag `nBadVer` (`0` = direct patch jump allowed, non-zero = step-by-step `nVer + 1` updates required).
 
-- **Columns:** 4 | **Rows in 2014 backup:** 8
-- **Declared primary key:** `idx`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `UpgradeSvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+- **Columns:** 4
+- **Declared primary key:** `idx` (`PK_FileVerIndex`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` row ID and PK. Note `UpgradeSvr.exe` indexes versions in memory by the `nVer` column value, **not** by this `idx` column. |
-| `chVer` | `varchar(32)` | NULL | — | — | Version label string (`varchar(32)`, nullable), e.g. `Ver_Chn_1.3.0` ... `Ver_Chn_1.6.6` in backup. Client sends its version string as `chVersion`; UpgradeSvr matches it with `strcmp` against `chVer`. Must match `upgradesvr.ini` `[Server] Version` (`Ver_Chn_1.6.7`) for the "already current" branch (note `Ver_Chn_1.6.7` is not present in this backup's 8 rows). |
-| `nVer` | `int` | NULL | — | — | Numeric version step index (`nVer`). Values `0`–`5` in backup (`Ver_Chn_1.3.0`→`0`, `1.3.1`→`1`, `1.4.1`→`2`, `1.4.3`→`3`, `1.4.4`→`4`, `1.6.5`→`4`, `1.6.6`→`5` — note `1.4.4` and `1.6.5` share `nVer = 4`). Defines patch ordering: patch manifests apply for rows with `FileVersion.nVer` greater than client's `nVer` (or equal to `clientNVer + 1` in single-step mode). |
-| `nBadVer` | `int` | NOT NULL | `0` | — | Step-by-step patch flag (`nBadVer`, `NOT NULL`, default `0`). `0` on all 8 rows in backup.<br />`0` = normal version: client with `nBadVer = 0` patches **directly** to the latest version (`nVer > clientNVer` manifest rows are sent).<br />Non-zero (`1` etc.) = "bad"/incomplete intermediate version: `UpgradeSvr.exe` (`FUN_00406...` handler for `0x301a`) forces **single-step patching** — only sends `nVer == clientNVer + 1` manifest rows and tells client to update to `chVer` of that next `nVer` first. |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | Version-index table primary key (`idx`, `int IDENTITY(1,1)`): auto-increment row key. Patch step ordering is determined by `nVer`, not this `idx` column. |
+| `chVer` | `varchar(32)` | NULL | — | — | Version label string (`chVer`, `varchar(32)`): version identifier string compared by exact match to map a client's reported version to numeric patch step `nVer`. |
+| `nVer` | `int` | NULL | — | — | Numeric patch step index (`nVer`, `int`): numeric step associated with a version label `chVer`. Patch manifests (`FileVersion.nVer`) are ordered by this step value. Different version label strings may point to the same numeric `nVer` step. |
+| `nBadVer` | `int` | NOT NULL | `0` | — | Step-by-step patch flag (`nBadVer`, `int`, `NOT NULL`, default `0`):<br />`0` = normal version — client can patch **directly** to the target version by applying all manifest entries with `nVer` greater than the client's `nVer`.<br />Non-zero (e.g. `1`) = incomplete / intermediate version requiring **single-step** patching — client updates only to `nVer + 1` in one pass, then repeats until reaching the target. |
 
 ### FileVersion
 
-Incremental patch file manifest. Defines which files to add or update for each version step (`nVer` values `2`, `3`, `4`, `5` in backup). Loaded into an in-memory array at startup by `UpgradeSvr.exe` and streamed to launcher in `0x301c` packets (`chFileName`, `chFileFolder`, `chFileNameEx`, `chFileFolderEx`, `chRezName`, `chRezFolder`, `chFileSize`, `nComp`, `nType`, `nEnd`) selected by `nVer` threshold.
+Incremental patch file-manifest table. Defines which files are added or updated at each patch step (`nVer`): source location (`chFileName`, `chFileFolder`), client target location (`chFileNameEx`, `chFileFolderEx`), `.rez` archive target (`chRezName`, `chRezFolder`), size string (`chFileSize`), compression/package flag (`nComp`) and entry type (`nType`: `0` loose file, `1` `.rez` internal file).
 
-- **Columns:** 11 | **Rows in 2014 backup:** 2,786
-- **Declared primary key:** `idx`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `UpgradeSvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+- **Columns:** 11
+- **Declared primary key:** `idx` (`PK_FileVersion`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` row ID and PK. `UpgradeSvr.exe` loads `fileversion` rows into an in-memory array at startup (separate from `idx` — selection uses `nVer`, not `idx`). |
-| `nVer` | `int` | NULL | — | — | Patch step/version index that introduced this manifest entry (`nver`, nullable). Matches `FileVerIndex.nVer` (`2`, `3`, `4`, `5` observed in backup; 2,786 rows total). Selected for clients whose current `nVer` is lower than `nver` (`nver > clientNVer`), or `nver == clientNVer + 1` in `nBadVer` single-step mode. |
-| `chFileName` | `varchar(64)` | NULL | — | — | Source file name on patch server (`varchar(64)`, nullable), e.g. `autoexec.cfg`, `CLIENTBUTES.TXT`. For `nType = 1` it is the file relative to its `.rez` source; sent as `chFileName`. |
-| `chFileFolder` | `varchar(255)` | NULL | — | — | Source folder path on patch server / FTP download path (`varchar(255)`, nullable), e.g. `heatupgrade\` or `heatupgrade\Game\Attributes\`. Sent as `chFileFolder`. |
+| `idx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | Manifest row primary key (`idx`, `int IDENTITY(1,1)`): auto-increment surrogate key for each manifest row. File selection for patching uses `nVer` rather than `idx`. |
+| `nVer` | `int` | NULL | — | — | Patch step that introduces this file version (`nVer`, `int`): links the manifest row to `FileVerIndex.nVer`. Included in a client's update set when greater than the client's current `nVer` (or equal to `clientNVer + 1` in step-by-step mode). |
+| `chFileName` | `varchar(64)` | NULL | — | — | Source file name (`chFileName`, `varchar(64)`): file name of the patch source file on the download server. |
+| `chFileFolder` | `varchar(255)` | NULL | — | — | Source folder path (`chFileFolder`, `varchar(255)`): folder path of the source file on the patch download location. |
 | `chFileNameEx` | `varchar(64)` | NULL | — | — | Target file name on client (`varchar(64)`, nullable) — for loose files same as `chFileName` (`autoexec.cfg`); for `.rez` entries (`nType = 1`) the file name inside the archive (`CLIENTBUTES.TXT`). Sent as `chFileNameEx`. |
-| `chFileFolderEx` | `varchar(255)` | NULL | — | — | Target folder relative to client root (for `nType = 0`) or internal folder inside `.rez` (for `nType = 1`), `varchar(255)`. Examples in backup: `.\` for `autoexec.cfg` vs `Attributes\` inside `Attributes.rez`. Sent as `chFileFolderEx`. |
-| `chRezName` | `varchar(64)` | NULL | — | — | Target `.rez` archive file name (`varchar(64)`, nullable). `'none'` (string literal) on **all** `nType = 0` rows (10 rows); an actual archive name such as `Attributes.rez` on **all** `nType = 1` rows (2,776 rows). |
-| `chRezFolder` | `varchar(255)` | NULL | — | — | Target directory of the `.rez` archive relative to client root (`varchar(255)`, nullable). `'none'` on `nType = 0` rows (or path); on `nType = 1` rows e.g. `Game\` (so archive is at `Game\Attributes.rez`). Sent as `chRezFolder`. |
-| `chFileSize` | `varchar(32)` | NULL | — | — | File size in **bytes stored as a string** (`varchar(32)`, nullable), e.g. `'5132'`, `'14764'`. Sent to client as string key `chFileSize` in `0x301c` (launcher parses it as size). |
-| `nComp` | `int` | NULL | — | — | Compression / package flag sent verbatim to client as integer `nComp` in `0x301c` (`int`, nullable). `0` on 2,780 rows; `1` on 6 rows — all six `nComp = 1` rows are `.CAB` cabinet archive files (`CLIENTFX.CAB`, `CRES.CAB`, `CSHELL.CAB`, `EDITCTRL.CAB`, `OBJECT.CAB`, `SRES.CAB` for `nVer = 5`). `UpgradeSvr.exe` does not branch on `nComp` itself; it passes it straight to the patcher (used by launcher to handle unpacking). |
-| `nType` | `int` | NULL | — | — | Manifest entry type (`nType`, `int`, nullable). Sent as `nType` in `0x301c`:<br />`0` = standalone/loose file (`chRezName` is `'none'`, e.g. `autoexec.cfg`, `Default.prf`)<br />`1` = file to be placed inside a `.rez` archive (`chRezName` names the target `.rez`, `chFileFolderEx` is folder inside archive). Observed only `0` (10 rows) and `1` (2,776 rows). |
+| `chFileFolderEx` | `varchar(255)` | NULL | — | — | Target relative folder path (`chFileFolderEx`, `varchar(255)`): for loose files (`nType = 0`), the destination folder relative to the client installation root (e.g. `.\`); for `.rez` entries (`nType = 1`), the folder path **inside** the `.rez` archive. |
+| `chRezName` | `varchar(64)` | NULL | — | — | Target `.rez` archive file name (`chRezName`, `varchar(64)`): for standalone loose files (`nType = 0`) the string literal `'none'`; for archive-internal entries (`nType = 1`) the name of the `.rez` archive containing the file. |
+| `chRezFolder` | `varchar(255)` | NULL | — | — | Target directory of the `.rez` archive relative to client root (`chRezFolder`, `varchar(255)`): `'none'` (or unused path) for loose-file entries (`nType = 0`), and the archive's client-relative folder path for `.rez` entries (`nType = 1`). |
+| `chFileSize` | `varchar(32)` | NULL | — | — | File size stored as text (`chFileSize`, `varchar(32)`): file size in bytes stored as a string literal (e.g. `'5132'`); string type means clients/consumers parse the numeric value. |
+| `nComp` | `int` | NULL | — | — | Compression / package handling flag (`nComp`, `int`): flag passed as a manifest attribute to indicate how a patched file entry should be handled/packaged (`0` = standard/uncompressed entry, `1` = pre-packaged cabinet (`.CAB`) style entry). |
+| `nType` | `int` | NULL | — | — | Manifest entry type (`nType`, `int`):<br />`0` = standalone / loose file (placed directly on disk at `chFileFolderEx` relative to client root; `chRezName` is `'none'`)<br />`1` = file belonging inside a `.rez` archive (target archive given by `chRezName` in folder `chRezFolder`, internal path given by `chFileFolderEx` and `chFileNameEx`). |
 
 ### Test
 
-Development/test table. Two `varchar(50)` dummy string columns and a non-identity `int` column (`chtest` not in PK). Composite primary key `(idx, chtestname)`. Not referenced anywhere in server binaries or procedures.
+Development/test table with two `varchar(50)` string columns and one non-identity `int` column (`chtest` not in PK), composite primary key `(idx, chtestname)`. Not referenced by stored procedures.
 
-- **Columns:** 3 | **Rows in 2014 backup:** 0
-- **Declared primary key:** `idx`, `chtestname`
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
+- **Columns:** 3
+- **Declared primary key:** `idx`, `chtestname` (`PK_Test`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `idx` | `int` | NOT NULL | — | PK | `int` (not identity) test column; part of 2-column composite PK `(idx, chtestname)`. Dummy/development table (0 rows, no binary references). |
-| `chtest` | `varchar(50)` | NOT NULL | — | — | Dummy string column (`varchar(50)`, `NOT NULL`). Part of test table; unused by server binaries. |
-| `chtestname` | `varchar(50)` | NOT NULL | — | PK | Dummy string column (`varchar(50)`, `NOT NULL`). Part of composite PK `(idx, chtestname)`. |
+| `idx` | `int` | NOT NULL | — | PK | Test numeric key column (`idx`, `int`, `NOT NULL`): non-identity integer column; part of the 2-column composite primary key `(idx, chtestname)`. |
+| `chtest` | `varchar(50)` | NOT NULL | — | — | Dummy string column (`chtest`, `varchar(50)`, `NOT NULL`): test text column included in this development/test table's schema. Not part of the composite primary key and not referenced by stored procedures. |
+| `chtestname` | `varchar(50)` | NOT NULL | — | PK | Dummy string key column (`chtestname`, `varchar(50)`, `NOT NULL`): second string column of the test table and part of its composite primary key `(idx, chtestname)`. |
 
-## Referenced by Binary but Missing from Backup
+## Referenced by Queries but Absent from `db/upgradesvr_2014.bak`
 
-`delfileversion` is queried by `UpgradeSvr.exe` (`SELECT nver, chFileName, chFileFolder, chFileNameEx, chFileFolderEx, chRezName, chRezFolder, chFileSize, nComp, nType FROM delfileversion`) but does **not** exist in `db/upgradesvr_2014.bak`. Column names come from the binary `SELECT` string; types (`Type` column) are inferred from twin `FileVersion` columns. Missing table load is non-fatal (`delfileversion` load failure leaves an empty delete list).
+`delfileversion` is queried by a deletion-manifest `SELECT` statement (`SELECT nver, chFileName, chFileFolder, chFileNameEx, chFileFolderEx, chRezName, chRezFolder, chFileSize, nComp, nType FROM delfileversion`) that mirrors the `FileVersion` column list, but the table does **not** exist in `db/upgradesvr_2014.bak`. Column names below come from that `SELECT` list; types are inferred from the matching `FileVersion` columns and `Null` is `unknown` / `未知` (no table metadata). If `delfileversion` is not created in `upgradesvr`, that `SELECT` fails with an invalid-object error.
 
 ### delfileversion
 
-File-deletion patch manifest **referenced by `UpgradeSvr.exe` but absent from `db/upgradesvr_2014.bak`**. Column names below come from `UpgradeSvr.exe` `SELECT` string (`0x423178`) — column types/lengths are inferred from `FileVersion` (identical `SELECT` column list); `UpgradeSvr.exe` loads them into the same 44-byte record layout. Behavior verified in REA (`FUN_00401de8`, `FUN_00408573`): **if the table is missing, the load returns an empty list without failing startup**, so deletion-list responses (`0x3021`, `nListDelNum` in `0x301a`) simply have `0` delete entries.
-
-- When `delfileversion` **is** present, `0x3021` packets send `chFileName`, `chFileFolder`, `chFileNameEx`, `chFileFolderEx`, `chRezName`, `chRezFolder`, then the `nComp` field under key **`nFolder`** (binary key-name quirk), `nType`, and `nEnd` (`1` on last item). `chFileSize` is loaded from SQL but not sent in `0x3021`.
+Patch file-deletion manifest **referenced by the deletion-list query but not present in `db/upgradesvr_2014.bak`**. Column names come from the deletion-list `SELECT` query; its column list mirrors `FileVersion` exactly, so column types below are inferred from `FileVersion`. Queries against it fail with an invalid-object error if this table is not created.
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `nVer` | `int (inferred)` | unknown | — | — | Version step that removes this file (`nver`). `delfileversion` rows are selected by the same `nVer > clientNVer` (or `nVer == clientNVer + 1` in single-step mode) rule as `fileversion` (`FUN_00407f13`/`FUN_00407f38`). Column type from binary SQL matches `fileversion`. |
-| `chFileName` | `varchar(64) (inferred)` | unknown | — | — | File name to delete from client (`chFileName`, varchar(64) per `fileversion` twin schema). Sent as `chFileName` in `0x3021` delete-list packets. |
-| `chFileFolder` | `varchar(255) (inferred)` | unknown | — | — | Folder of file to delete on client (`chFileFolder`, `varchar(255)` per twin schema). Sent as `chFileFolder` in `0x3021`. |
-| `chFileNameEx` | `varchar(64) (inferred)` | unknown | — | — | Target/inner file name for deletion (`chFileNameEx`, `varchar(64)` per twin schema) — e.g. name inside `.rez` when `nType = 1`. Sent as `chFileNameEx` in `0x3021`. |
-| `chFileFolderEx` | `varchar(255) (inferred)` | unknown | — | — | Target folder / internal `.rez` folder of item to delete (`chFileFolderEx`, `varchar(255)` per twin schema). Sent as `chFileFolderEx` in `0x3021`. |
-| `chRezName` | `varchar(64) (inferred)` | unknown | — | — | `.rez` archive from which file is removed (`chRezName`, `varchar(64)` per twin schema; `'none'` for loose files). Sent as `chRezName` in `0x3021`. |
-| `chRezFolder` | `varchar(255) (inferred)` | unknown | — | — | Folder of the target `.rez` archive (`chRezFolder`, `varchar(255)` per twin schema). Sent as `chRezFolder` in `0x3021`. |
-| `chFileSize` | `varchar(32) (inferred)` | unknown | — | — | File size column (`chFileSize`) present in `delfileversion` `SELECT` and loaded into record offset `+0x20`, **but not sent** in `0x3021` packets (`FUN_00408573` omits `chFileSize` for deletions). |
-| `nComp` | `int (inferred)` | unknown | — | — | Manifest flag column of `delfileversion` (`nComp`, int). Loaded into offset `+0x24` of the delete-list record and sent in `0x3021` packets under key **`nFolder`** (binary key-name quirk verified in `FUN_00408573`, not `nComp`). |
-| `nType` | `int (inferred)` | unknown | — | — | Delete-entry type flag (`nType`, int). Loaded at record offset `+0x28` and sent as `nType` in `0x3021` delete-list packets (analogous to `fileversion.nType` distinguishing loose files vs `.rez` contents). |
+| `nVer` | `int (inferred)` | unknown | — | — | Removal step number (`nver`, `int` — inferred): numeric patch step `nVer` at which the listed files should be removed (shares the version-step meaning of `FileVersion.nVer` / `FileVerIndex.nVer`). |
+| `chFileName` | `varchar(64) (inferred)` | unknown | — | — | File name to remove (`chFileName`, `varchar(64)` — inferred from `FileVersion`): name of the file entry targeted for removal. |
+| `chFileFolder` | `varchar(255) (inferred)` | unknown | — | — | Source/manifest folder of removal entry (`chFileFolder`, `varchar(255)` — inferred from `FileVersion`): folder field paired with `chFileName` in the deletion manifest. |
+| `chFileNameEx` | `varchar(64) (inferred)` | unknown | — | — | Target file name on client for removal (`chFileNameEx`, `varchar(64)` — inferred from `FileVersion`): file name at the client destination (or name inside a `.rez` archive when `nType = 1`). |
+| `chFileFolderEx` | `varchar(255) (inferred)` | unknown | — | — | Target folder / internal `.rez` folder for removal (`chFileFolderEx`, `varchar(255)` — inferred from `FileVersion`): destination folder on client for loose files, or internal path inside `.rez` when `nType = 1`. |
+| `chRezName` | `varchar(64) (inferred)` | unknown | — | — | Target `.rez` archive name (`chRezName`, `varchar(64)` — inferred from `FileVersion`): `.rez` archive from which the entry should be removed (`'none'` for loose-file entries, following `FileVersion` conventions). |
+| `chRezFolder` | `varchar(255) (inferred)` | unknown | — | — | Folder of target `.rez` archive (`chRezFolder`, `varchar(255)` — inferred from `FileVersion`): relative folder location of the `.rez` archive to be modified. |
+| `chFileSize` | `varchar(32) (inferred)` | unknown | — | — | Size field of delete manifest row (`chFileSize`, `varchar(32)` — inferred from `FileVersion`): string file-size column present in the delete-manifest query (analogous to `FileVersion.chFileSize`). |
+| `nComp` | `int (inferred)` | unknown | — | — | Handling flag of delete manifest entry (`nComp`, `int` — inferred from `FileVersion`): numeric flag associated with the file removal entry (same manifest flag family as `FileVersion.nComp`). |
+| `nType` | `int (inferred)` | unknown | — | — | Entry type flag of delete manifest (`nType`, `int` — inferred from `FileVersion`): distinguishes standalone file entries (`0`) from `.rez` archive-internal entries (`1`), following `FileVersion.nType` conventions. |

@@ -1,315 +1,235 @@
 ---
 title: "heatsvr — Shop, Lobby & Misc"
-description: "`heatsvr` ItemBase (all 68 items), drop tables, TodayMsg, heatsvr AuthLog, gmacc and legacy tables + missing medalbase."
+description: "heatsvr ItemBase, drop and reward tables, TodayMsg, AuthLog, gmacc, legacy tables and medalbase."
 ---
 
 <Callout type="warn" title="Version note">
 
-This section is based on the 1.6 server side leaked in 2004 (1.6-based analysis). Column definitions and row data come from restoring the SQL Server 2014 backups in `db/*_2014.bak` of a 1.6 deployment and scripting them out, cross-checked against the 1.6 server binaries via REA. 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
+This section documents the SQL Server databases of a **1.6-based analysis** (from the 2004 server-side version). Table and stored procedure definitions come from restoring `db/authsvr_2014.bak`, `db/heatsvr_2014.bak`, `db/heatsvrlog_2014.bak` and `db/upgradesvr_2014.bak` (SQL Server 2014 backups, internal version `782`) and exporting their metadata and DDL. Possible column values come from stored procedure SQL bodies, schema defaults, extended properties and domain code values. **Live row contents and row counts from the database are intentionally excluded.** Version 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
 
 </Callout>
 
-This page documents shop items, drop/reward tables, daily messages, the `heatsvr` online-state `AuthLog` and miscellaneous/legacy tables in `heatsvr` — plus `medalbase`, which is queried by `LobbySvr.exe` but missing from the 2014 backup.
+This page documents `heatsvr`'s shop item catalogue (`ItemBase`), item drop and level-reward probability rules (`GenMapItem`, `GenLevelItem`), daily notice (`TodayMsg`), online-state table (`AuthLog`), GM account table (`gmacc`), certificate/reject-queue and legacy OGB tables — plus `medalbase`, which is referenced by medal queries but not present in `db/heatsvr_2014.bak`.
+
+### Item Category Codes (`ItemBase.nType` & `nKind`)
+
+`ItemBase.nType` is the top-level item category and also corresponds to equipment slot indices `0`–`4` when an item is equipped (see `NewCharInven` on the [Characters & Skills](/en/database/heatsvr-characters) page). `ItemBase.nKind` is the sub-type within that category:
+
+- Weapons/firearms occupy low integer `nID` values starting at `0`; uniform/skin items occupy the `1000`+ `nID` range.
+- `nMinExp` is the minimum character EXP (`CharMain.nExp`) needed to buy/equip the item (`0` = unrestricted, positive integer = EXP threshold).
+- `nPrice` is the purchase price in gold (`0` or `NULL` items cannot be sold for gold; selling refunds half of `nPrice` using integer division).
+- `nNation` restricts item use to a nation faction (`1` = Kronoc, `2` = Cinor, `0` = any nation).
+
+`GenLevelItem` and `GenMapItem` reference `ItemBase.nID` in their `nItemID` columns:
+- **`GenLevelItem`:** level-group reward weights (`nLevel` group `0`–`3` → `nItemID` with `nPercent` probability weight `0`–`100`, designed to sum to `100` within each `nLevel` group).
+- **`GenMapItem`:** per-map drop rules (`nMapID`) gated by `nNation` (`0` any, `1` Kronoc, `2` Cinor) and level window (`nMinLvl`–`nMaxLvl`), with kill/death conditions (`nKill`, `nDead`) and random weight (`nRand`).
 
 ## Shop & Drop Tables
 
 ### ItemBase
 
-Shop item catalogue. Static definitions loaded into memory by `LobbySvr.exe` at startup (`SELECT nID, chitemName, nType, nKind, nMinExp, nQuality, nQualityRate, nPrice, nNation FROM itembase ORDER BY nType, nKind, nPrice` — loader `FUN_00412041`). Drives shop list responses (`0x4302`), price/exp/nation checks on purchase, half-price sell refunds, and item names also appear in `heatitem.txt`.
+Shop item catalogue table. Defines each item's `nID`, code `chitemName`, top category `nType`, sub-kind `nKind`, minimum EXP requirement `nMinExp`, quality parameters (`nQuality`, `nQualityRate`), price `nPrice` and nation restriction `nNation` (ordered as `ORDER BY nType, nKind, nPrice` in catalogue queries). Drives shop listings, purchase eligibility/deduction, half-price sell refunds and equipment-slot matching.
 
-- `nID` values are sparse: weapons/grenades occupy `0`–`64` (51 items, gaps at `6`, `11`, `34`–`44`), uniforms/skins occupy `1000`–`1015` (16 items). `heatitem.txt` lists exactly the same IDs and names.
+- Item ID domain structure: equipment item IDs occupy low integer values starting at `0` while uniform/skin items occupy the `1000`+ range. `nID` is the PK referenced by inventory and log item columns.
 
-- **Columns:** 9 | **Rows in 2014 backup:** 68
-- **Declared primary key:** `nID`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+- **Columns:** 9
+- **Declared primary key:** `nID` (`PK_ItemBase`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `nID` | `int` | NOT NULL | — | PK | Shop item ID (`nID`, PK, `NOT NULL`). Referenced by `NewCharInven.nitemIDxx`, `TradeItemLog.nItemIDxxA/B`, `GenLevelItem.nItemID`, `GenMapItem.nItemID` and logs. Weapon IDs `0`–`64` (sparse — 51 weapon item rows), uniform/skin IDs `1000`–`1015` (16 rows). Item `0` = `N-9` knife. |
-| `chitemName` | `varchar(24)` | NULL | — | — | Item code/name string (`varchar(24)`, nullable). Stored with **literal leading and trailing TAB (`\t`) characters** in all 68 backup rows, e.g. `'\tM4F1\t'`, `'\tHG53\t'`, `'\tBase_cc0\t'`. Trim `\t`/whitespace when displaying. Matches names in `heatitem.txt`. |
-| `nType` | `int` | NULL | — | — | Item top-level category (`nType`, nullable). Matches equipment slot index for slots `0`–`4` (move handler `FUN_0041e7cb` requires `item.nType == slotIdx` for slots `< 7`) and shop `0x4301` filter (`nType = 4` also treated as wildcard by 2004 shop handler — omits `nKind` in ACK):<br />`0` = melee / default knife (`nKind = 0`, item `N-9` ID `0` only)<br />`1` = secondary weapons (`nKind = 0` handguns/pistols, `nKind = 1` shotguns)<br />`2` = primary firearms (`nKind = 0` assault rifles, `1` SMGs/carbines, `2` sniper rifles, `3` machine guns)<br />`3` = throwables / grenades (`nKind = 0`: `G61` frag grenade, `FB5` flashbang)<br />`4` = character uniforms / skins (`nKind = 0` or `1` for sex variant; IDs `1000`–`1015`) |
+| `nID` | `int` | NOT NULL | — | PK | Item ID (`nID`, `int` primary key): unique numeric identifier for each shop item. Equipment items use low integer IDs while uniform/skin items use the `1000`+ ID range. |
+| `chitemName` | `varchar(24)` | NULL | — | — | Item code / name string (`chitemName`, `varchar(24)`): short ASCII item code identifying the item model or uniform style. Values may include surrounding whitespace or TAB (`\t`) characters that should be trimmed for display. |
+| `nType` | `int` | NULL | — | — | Item top-level category (`nType`, `int`): also matches equipment slot indices `0`–`4` for equipped items.<br />`0` = melee / default knife<br />`1` = secondary weapon (pistols and shotguns; `nKind` `0` handgun, `1` shotgun)<br />`2` = primary firearm (`nKind` `0` assault rifle, `1` SMG/carbine, `2` sniper rifle, `3` machine gun)<br />`3` = throwable / grenade (`nKind` `0`)<br />`4` = character uniform / skin (`nKind` `0` or `1` for sex variant) |
 | `nKind` | `int` | NULL | — | — | Item sub-category within `nType` (`nKind`, nullable):<br />For `nType = 1`: `0` = handguns/pistols (`ES92F`, `Grock17`, `D.Eagle`...), `1` = shotguns (`SR590F`, `SFAS-12`, `BNNova`...)<br />For `nType = 2`: `0` = assault rifles (`M4F1`, `EK47`, `PAMAS`, `M16F2`...), `1` = SMGs / compact carbines (`HG53`, `NP5`, `MicroUJI`, `G1`, `F90`...), `2` = sniper rifles (`FSG1`, `CCG69`, `NSG90`, `VarretM95`, `Dragonov`), `3` = machine guns (`HM249`, `HM60`, `MINIM`...)<br />For `nType = 4` (uniforms): `0` vs `1` = sex variant matching `CharMain.nSexType` (`nKind = 0` on `Base_cc0`/`cc1` style names, `nKind = 1` on `Base_cc2`/`cc3` style names; verified 100% correlation with `nSexType` in `NewCharInven.nitemID04`)<br />For `nType = 0` and `3`: always `0`. |
-| `nMinExp` | `int` | NULL | — | — | Minimum EXP required to purchase/equip (`nMinExp`, nullable). Compared against character `CharMain.nExp` in shop buy (`+0x14` item field in `FUN_0041ef47`) and slot move (`nReason = 0x23` on buy / `0x24` on move when `nExp < nMinExp`). Observed only 3 values:<br />`0` = no EXP requirement (28 items; buy handler also treats `0` as unrestricted)<br />`148233` = mid rank requirement (30 items)<br />`4107306` = high rank requirement (10 top-tier items)<br />Client maps `nMinExp` to military rank label (`從...開始即可購買`). |
-| `nQuality` | `int` | NULL | — | — | Item quality / tier attribute (`nQuality`, nullable). `0` on all 68 rows in backup (quality/grade parameter read by `LobbySvr.exe` item loader alongside `nQualityRate`). |
-| `nQualityRate` | `int` | NULL | — | — | Item quality rate parameter (`nQualityRate`, nullable). `0` on all 68 rows in backup (paired rate column for `nQuality`). |
-| `nPrice` | `int` | NULL | — | — | Shop purchase price in gold (`nPrice`, nullable). Non-negative integers (`0` for default `N-9` knife and default pistols/uniforms up to `6,593,000`). Buy deducts full `nPrice`; sell refunds `nPrice / 2` (integer division). Items with `nPrice > 200,000` are logged to `SelItemLog` (if `nLogStat` on) and items with `nPrice == 0` are rejected on sell (`nReason = 0x13`). |
+| `nMinExp` | `int` | NULL | — | — | Minimum EXP requirement (`nMinExp`, `int`): minimum character `nExp` needed to buy or equip the item. `0` = no EXP restriction; any positive integer = required EXP threshold (mapped by the client to a rank label). |
+| `nQuality` | `int` | NULL | — | — | Item quality parameter (`nQuality`, `int`): item quality/tier attribute loaded from the item definition table (typically `0` default quality). |
+| `nQualityRate` | `int` | NULL | — | — | Item quality rate parameter (`nQualityRate`, `int`): auxiliary rate parameter paired with `nQuality` (`int`, typically `0`). |
+| `nPrice` | `int` | NULL | — | — | Item price in gold (`nPrice`, `int`): shop purchase price in gold coins. Buying deducts `nPrice` from character money; selling refunds `nPrice / 2` (integer division). Items with `nPrice = 0` or null price are not sellable. |
 | `nNation` | `int` | NULL | — | — | Nation restriction for item (`nNation`, nullable):<br />`0` = all nations (no nation restriction — verified in shop buy logic: allowed when `item.nNation == char.nation` OR `item.nNation == 0`)<br />`1` = Kronoc only (e.g. `EK47`, `EK21`, `K36P`, `GaliiSAR` family weapons)<br />`2` = Cinor only (e.g. `M4F1`, `PAMAS`, `M16F2` family weapons) |
 
-#### Full Item Catalogue (`ItemBase` all 68 rows, tabs trimmed)
+#### `ItemBase` (`nType`, `nKind`) Category Reference
 
-| `nID` | Item code (`chitemName` trimmed) | `nType` | `nKind` | `nMinExp` | `nPrice` | `nNation` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `0` | `N-9` | `0` | `0` | `0` | `0` | `0` |
-| `1` | `HG53` | `2` | `1` | `148233` | `1552000` | `0` |
-| `2` | `M4F1` | `2` | `0` | `0` | `296000` | `2` |
-| `3` | `EK47` | `2` | `0` | `0` | `296000` | `1` |
-| `4` | `SR590F` | `1` | `1` | `0` | `137000` | `0` |
-| `5` | `FSG1` | `2` | `2` | `0` | `445000` | `0` |
-| `7` | `G61` | `3` | `0` | `0` | `600` | `0` |
-| `8` | `FB5` | `3` | `0` | `0` | `600` | `0` |
-| `9` | `PAMAS` | `2` | `0` | `0` | `181000` | `2` |
-| `10` | `HM249` | `2` | `3` | `0` | `155000` | `0` |
-| `12` | `ES92F` | `1` | `0` | `0` | `0` | `0` |
-| `13` | `EK21` | `2` | `0` | `0` | `100000` | `1` |
-| `14` | `M16F2` | `2` | `0` | `0` | `100000` | `2` |
-| `15` | `NP5` | `2` | `1` | `148233` | `857000` | `0` |
-| `16` | `Grock17` | `1` | `0` | `0` | `353000` | `0` |
-| `17` | `ES92FS` | `1` | `0` | `0` | `0` | `0` |
-| `18` | `EK48` | `2` | `0` | `148233` | `1817000` | `1` |
-| `19` | `SR500` | `1` | `1` | `148233` | `613000` | `0` |
-| `20` | `M4F1RIS` | `2` | `0` | `148233` | `1817000` | `2` |
-| `21` | `SFAS-12` | `1` | `1` | `0` | `233000` | `0` |
-| `22` | `CCG69` | `2` | `2` | `0` | `151000` | `0` |
-| `23` | `HM60` | `2` | `3` | `148233` | `657000` | `0` |
-| `24` | `NP5K` | `2` | `1` | `148233` | `578000` | `0` |
-| `25` | `K36P` | `2` | `0` | `148233` | `1074000` | `1` |
-| `26` | `HM60E3` | `2` | `3` | `148233` | `2544000` | `0` |
-| `27` | `CCG80` | `2` | `2` | `148233` | `921000` | `0` |
-| `28` | `MicroUJI` | `2` | `1` | `0` | `145000` | `0` |
-| `29` | `MINIM` | `2` | `3` | `148233` | `1452000` | `0` |
-| `30` | `G1` | `2` | `1` | `0` | `224000` | `0` |
-| `31` | `PAMAS-C` | `2` | `0` | `148233` | `1074000` | `2` |
-| `32` | `K36C` | `2` | `0` | `0` | `181000` | `1` |
-| `33` | `F90` | `2` | `1` | `4107306` | `5189000` | `0` |
-| `45` | `Grock26` | `1` | `0` | `148233` | `1789000` | `0` |
-| `46` | `D.Eagle` | `1` | `0` | `4107306` | `4841000` | `0` |
-| `47` | `D.Eagle2` | `1` | `0` | `4107306` | `5957000` | `0` |
-| `48` | `SFAS-13` | `1` | `1` | `148233` | `1295000` | `0` |
-| `49` | `BNNova` | `1` | `1` | `148233` | `2917000` | `0` |
-| `50` | `BNM4` | `1` | `1` | `4107306` | `5117000` | `0` |
-| `51` | `G1A1` | `2` | `1` | `0` | `365000` | `0` |
-| `52` | `NP5KDH` | `2` | `1` | `148233` | `3077000` | `0` |
-| `53` | `G2` | `2` | `0` | `148233` | `585000` | `2` |
-| `54` | `HG70` | `2` | `0` | `148233` | `3117000` | `2` |
-| `55` | `HG90` | `2` | `0` | `4107306` | `5333000` | `2` |
-| `56` | `P2000` | `2` | `0` | `4107306` | `6593000` | `2` |
-| `57` | `GaliiSAR` | `2` | `0` | `148233` | `585000` | `1` |
-| `58` | `EUGA1` | `2` | `0` | `148233` | `3117000` | `1` |
-| `59` | `EUGA2` | `2` | `0` | `4107306` | `5333000` | `1` |
-| `60` | `M8A1` | `2` | `0` | `4107306` | `6593000` | `1` |
-| `61` | `HM60E4` | `2` | `3` | `4107306` | `5792000` | `0` |
-| `62` | `NSG90` | `2` | `2` | `148233` | `1845000` | `0` |
-| `63` | `VarretM95` | `2` | `2` | `148233` | `3320000` | `0` |
-| `64` | `Dragonov` | `2` | `2` | `4107306` | `5657000` | `0` |
-| `1000` | `Base_cc0` | `4` | `0` | `0` | `0` | `2` |
-| `1001` | `Base_cc1` | `4` | `0` | `0` | `0` | `1` |
-| `1002` | `Base_cc2` | `4` | `1` | `0` | `0` | `2` |
-| `1003` | `Base_cc3` | `4` | `1` | `0` | `0` | `1` |
-| `1004` | `Desert_ca0` | `4` | `0` | `0` | `300000` | `2` |
-| `1005` | `Desert_ca1` | `4` | `0` | `0` | `300000` | `1` |
-| `1006` | `Desert_ca2` | `4` | `1` | `0` | `300000` | `2` |
-| `1007` | `Desert_ca3` | `4` | `1` | `0` | `300000` | `1` |
-| `1008` | `Jungle_cb0` | `4` | `0` | `148233` | `760000` | `2` |
-| `1009` | `Jungle_cb1` | `4` | `0` | `148233` | `760000` | `1` |
-| `1010` | `Jungle_cb2` | `4` | `1` | `148233` | `760000` | `2` |
-| `1011` | `Jungle_cb3` | `4` | `1` | `148233` | `760000` | `1` |
-| `1012` | `Urban_cb0` | `4` | `0` | `148233` | `1860000` | `2` |
-| `1013` | `Urban_cb1` | `4` | `0` | `148233` | `1860000` | `1` |
-| `1014` | `Urban_cb2` | `4` | `1` | `148233` | `1860000` | `2` |
-| `1015` | `Urban_cb3` | `4` | `1` | `148233` | `1860000` | `1` |
-
-#### Grouped by `(nType, nKind)`
-
-| `nType` | `nKind` | Category | Item count | `nID` = item code (`nNation`: `1` Kronoc, `2` Cinor, `0` any) |
+| `nType` | `nKind` | Category meaning | Typical `nID` space | Equipped slot correspondence |
 | --- | --- | --- | --- | --- |
-| `0` | `0` | Melee / default knife | 1 | `0` N-9 |
-| `1` | `0` | Handguns / pistols | 6 | `12` ES92F, `16` Grock17, `17` ES92FS, `45` Grock26, `46` D.Eagle, `47` D.Eagle2 |
-| `1` | `1` | Shotguns | 6 | `4` SR590F, `19` SR500, `21` SFAS-12, `48` SFAS-13, `49` BNNova, `50` BNM4 |
-| `2` | `0` | Assault rifles | 18 | `2` M4F1, `3` EK47, `9` PAMAS, `13` EK21, `14` M16F2, `18` EK48, `20` M4F1RIS, `25` K36P, `31` PAMAS-C, `32` K36C, `53` G2, `54` HG70, `55` HG90, `56` P2000, `57` GaliiSAR, `58` EUGA1, `59` EUGA2, `60` M8A1 |
-| `2` | `1` | Submachine guns / compact weapons | 8 | `1` HG53, `15` NP5, `24` NP5K, `28` MicroUJI, `30` G1, `33` F90, `51` G1A1, `52` NP5KDH |
-| `2` | `2` | Sniper rifles | 6 | `5` FSG1, `22` CCG69, `27` CCG80, `62` NSG90, `63` VarretM95, `64` Dragonov |
-| `2` | `3` | Machine guns | 5 | `10` HM249, `23` HM60, `26` HM60E3, `29` MINIM, `61` HM60E4 |
-| `3` | `0` | Grenades / throwables | 2 | `7` G61, `8` FB5 |
-| `4` | `0` | Uniform skins — sex variant 0 (`nSexType = 0`) | 8 | `1000` Base_cc0, `1001` Base_cc1, `1004` Desert_ca0, `1005` Desert_ca1, `1008` Jungle_cb0, `1009` Jungle_cb1, `1012` Urban_cb0, `1013` Urban_cb1 |
-| `4` | `1` | Uniform skins — sex variant 1 (`nSexType = 1`) | 8 | `1002` Base_cc2, `1003` Base_cc3, `1006` Desert_ca2, `1007` Desert_ca3, `1010` Jungle_cb2, `1011` Jungle_cb3, `1014` Urban_cb2, `1015` Urban_cb3 |
+| `0` | `0` | Melee / knife (default melee weapon category) | Low integer (`0`+) | `nitemID00` |
+| `1` | `0` | Handgun / pistol | Low integer (`0`+) | `nitemID01` |
+| `1` | `1` | Shotgun | Low integer (`0`+) | `nitemID01` |
+| `2` | `0` | Assault rifle | Low integer (`0`+) | `nitemID02` |
+| `2` | `1` | Submachine gun / compact carbine | Low integer (`0`+) | `nitemID02` |
+| `2` | `2` | Sniper rifle | Low integer (`0`+) | `nitemID02` |
+| `2` | `3` | Machine gun | Low integer (`0`+) | `nitemID02` |
+| `3` | `0` | Grenade / throwable weapon | Low integer (`0`+) | `nitemID03` |
+| `4` | `0` | Character uniform / skin variant `0` (pairs with `nSexType = 0`) | `1000`+ range | `nitemID04` |
+| `4` | `1` | Character uniform / skin variant `1` (pairs with `nSexType = 1`) | `1000`+ range | `nitemID04` |
 
 ### GenMapItem
 
-Per-map random item drop rules (`14` maps × `11` rules per map in backup). Read at startup by `LobbySvr.exe` (`SELECT nMapId, nDead, nItemID, nKill, nRand, nNation, nMinLvl, nMaxLvl FROM GenMapItem`). Each rule specifies map (`nMapID`), nation restriction (`nNation`), level/rank window (`nMinLvl`–`nMaxLvl`), kill/death conditions (`nKill`, `nDead`), random weight (`nRand`) and item to grant (`nItemID` → `ItemBase.nID`).
+Per-map random item-generation rule table. Each rule specifies the map (`nMapID`), nation restriction (`nNation`: `0` all, `1` Kronoc, `2` Cinor), level window (`nMinLvl`–`nMaxLvl`), kill/death conditions (`nKill`, `nDead`), random weight (`nRand`) and the item to grant (`nItemID` → `ItemBase.nID`).
 
-- **Columns:** 9 | **Rows in 2014 backup:** 154
-- **Declared primary key:** `nidx`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+- **Columns:** 9
+- **Declared primary key:** `nidx` (`PK_RandMapItemTest`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` row ID (`nidx`, PK). 154 rows in backup (`14` maps × `11` drop rules per map). |
-| `nMapID` | `int` | NOT NULL | — | — | Map ID this drop rule applies to (`nMapID`, `NOT NULL`). Observed map IDs `0`–`5` and `8`–`15` (14 distinct map IDs, 11 rules each — e.g. `1`–`5` have `nItemID` variety per nation/level). |
-| `nNation` | `int` | NULL | — | — | Nation restriction for this drop rule (`nNation`, nullable). `0` = all nations (`98` rows), `1` = Kronoc only (`28` rows), `2` = Cinor only (`28` rows). |
-| `nMinLvl` | `int` | NULL | — | — | Minimum rank/level window for drop eligibility (`nMinLvl`, nullable). Observed `0` (28 rows — lower bound open/`0`), `1` (56 rows), `2` (42 rows), `3` (28 rows). |
-| `nMaxLvl` | `int` | NULL | — | — | Maximum rank/level window for drop eligibility (`nMaxLvl`, nullable). Observed `1`, `2`, `3`, and `10` (`10` = open upper bound used with `nMinLvl = 0`, each 42 rows). Paired with `nMinLvl` as a `[min, max]` level window. |
-| `nKill` | `int` | NULL | — | — | Kill-count condition threshold for item generation (`nKill`, nullable). Observed `3` (44 rows), `5` (44 rows), `6` (66 rows). Combined with `nDead` and `nRand` to roll random drops. |
-| `nDead` | `int` | NULL | — | — | Death-count condition for drop rule (`nDead`, nullable). `0` on all 154 rows in backup. |
-| `nRand` | `int` | NULL | — | — | Random-roll weight / probability parameter (`nRand`, nullable). Observed values `5`, `10`, `20`, `50`, `100`, `200`, `300` — larger values give higher relative weight within matching condition rules. |
-| `nItemID` | `int` | NULL | — | — | Item ID to generate when rule triggers (`nItemID`, nullable). References `ItemBase.nID` (observed `1`–`5`, `7`, `8`, `10`, `13`, `14`, `15` — starter/mid weapons and grenades). |
+| `nidx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | Drop-rule row primary key (`nidx`, `int IDENTITY(1,1)`): auto-increment identifier for a map drop rule row. |
+| `nMapID` | `int` | NOT NULL | — | — | Map ID (`nMapID`, `int`): map identifier to which this drop rule applies (`NOT NULL`). |
+| `nNation` | `int` | NULL | — | — | Nation restriction for this drop rule (`nNation`, `int`): `0` = applies to all nations, `1` = Kronoc only, `2` = Cinor only. |
+| `nMinLvl` | `int` | NULL | — | — | Minimum level bound (`nMinLvl`, `int`): lower level/rank bound of the eligibility window for this drop rule (`0` = no minimum restriction). |
+| `nMaxLvl` | `int` | NULL | — | — | Maximum level bound (`nMaxLvl`, `int`): upper level/rank bound of the eligibility window for this drop rule. |
+| `nKill` | `int` | NULL | — | — | Kill threshold condition (`nKill`, `int`): kill-count threshold condition for the drop rule. |
+| `nDead` | `int` | NULL | — | — | Death-count condition (`nDead`, `int`): death-count condition value paired with `nKill` in a map's random item generation rule. |
+| `nRand` | `int` | NULL | — | — | Random weight parameter (`nRand`, `int`): relative random-roll weight/probability parameter; larger values increase relative selection weight among matching rules. |
+| `nItemID` | `int` | NULL | — | — | Item to generate (`nItemID`, `int`): `ItemBase.nID` of the item granted when this drop rule triggers. |
 
 ### GenLevelItem
 
-Per-level-group item reward probability table (4 `nLevel` groups `0`–`3` in backup). Read by `LobbySvr.exe` (`SELECT nLevel, nItemID, nPercent FROM GenLevelItem`). Within each `nLevel` group the `nPercent` values sum to exactly `100`.
+Per-level-group item reward probability table. Keyed by `nLevel` group (group values `0`–`3`) with `nItemID` (referencing `ItemBase.nID`) and `nPercent`; within each `nLevel` group the `nPercent` weights are designed to sum to `100`.
 
-- **Columns:** 4 | **Rows in 2014 backup:** 19
-- **Declared primary key:** `nIdx`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe` (unqualified table names resolve via each connection's DSN default DB)
+- **Columns:** 4
+- **Declared primary key:** `nIdx` (`PK_GenLevelItem`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` surrogate PK (19 rows in backup). |
-| `nLevel` | `int` | NULL | — | — | Level / rank tier group for the reward (`nLevel`, nullable). Observed values `0`, `1`, `2`, `3` (4 tier groups: 2, 6, 6, and 5 rows respectively). |
-| `nItemID` | `int` | NULL | — | — | Reward item ID (`nItemID`, nullable). References `ItemBase.nID` (observed item IDs `1` (`HG53`), `4`, `5`, `7`, `8`, `10`, `13`, `14`, `15` — weapons and grenades). |
-| `nPercent` | `int` | NULL | — | — | Reward percentage weight within its `nLevel` group (`nPercent`, nullable). Observed `5`, `7`, `9`, `10`, `16`, `30`, `35`, `50`. **Sums to exactly `100` for every `nLevel` group** (`0`→100, `1`→100, `2`→100, `3`→100), so values are true percentages summing to 100%. |
-
-#### `GenLevelItem` probability groups
-
-| `nLevel` group | Rows (`nItemID` × `nPercent`%) | `nPercent` sum |
-| --- | --- | --- |
-| `0` | `7` (G61) `50`%, `8` (FB5) `50`% | `100` |
-| `1` | `7` (G61) `30`%, `8` (FB5) `30`%, `4` (SR590F) `16`%, `15` (NP5) `10`%, `13` (EK21) `7`%, `14` (M16F2) `7`% | `100` |
-| `2` | `7` (G61) `30`%, `8` (FB5) `30`%, `4` (SR590F) `16`%, `1` (HG53) `10`%, `13` (EK21) `7`%, `14` (M16F2) `7`% | `100` |
-| `3` | `7` (G61) `35`%, `8` (FB5) `35`%, `4` (SR590F) `16`%, `10` (HM249) `9`%, `5` (FSG1) `5`% | `100` |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | Reward row primary key (`nIdx`, `int IDENTITY(1,1)`): auto-increment identifier for a level-reward probability row. |
+| `nLevel` | `int` | NULL | — | — | Reward level/tier group (`nLevel`, `int`): group key (`0`–`3` level groups) grouping item reward probabilities together. |
+| `nItemID` | `int` | NULL | — | — | Reward item ID (`nItemID`, `int`): references `ItemBase.nID` of the item awarded by this reward entry. |
+| `nPercent` | `int` | NULL | — | — | Reward probability percentage (`nPercent`, `int`): percentage chance (`0`–`100`) for the item within its `nLevel` group; weights within each `nLevel` group are designed to sum to `100`. |
 
 ## Lobby State, Notices & GM Table
 
 ### TodayMsg
 
-Daily announcement / banner message stack. Newest row by `nIdx DESC` is served as today's message (`SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nidx DESC`). Written via inline insert by both `LobbySvr.exe` and `ServiceManager.exe`. (Separate from `upgradesvr.ini` `[TodayMessage] TMessage` URL used by `UpgradeSvr`.)
+Daily announcement / banner message table. The newest message is read via `SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nidx DESC`; new messages are added with `INSERT INTO TodayMsg`.
 
-- **Columns:** 2 | **Rows in 2014 backup:** 1
-- **Declared primary key:** `nIdx`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `LobbySvr.exe`, `ServiceManager.exe` (unqualified table names resolve via each connection's DSN default DB)
+- **Columns:** 2
+- **Declared primary key:** `nIdx` (`PK_TodayMsg`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` sequence ID and PK (`nIdx`). Newest message chosen with `SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nidx DESC` (backup has 1 row with `nIdx = 6`). |
-| `chMsg` | `ntext` | NOT NULL | — | — | Daily notice / banner message text (`chMsg`, `ntext`, `NOT NULL`). Appended by `LobbySvr` inline `insert into todaymsg(chmsg) values('%s')` (ANSI literal) or `ServiceManager` (`N'%s'` Unicode literal), and read back by newest `nIdx`. |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | Message sequence ID (`nIdx`, `int IDENTITY(1,1)`): auto-increment primary key; largest `nIdx` identifies the newest message. |
+| `chMsg` | `ntext` | NOT NULL | — | — | Announcement message text (`chMsg`, `ntext`, `NOT NULL`): daily notice / banner text. The latest notice is selected as `SELECT TOP 1 chMsg FROM TodayMsg ORDER BY nIdx DESC`. |
 
 ### AuthLog
 
-Online-account state table in `heatsvr` (different schema from `authsvr.AuthLog`). One row per account (`chAccount` PK). Tracks login/logout IP, connect/disconnect timestamps and online flag `nstat` (`1` online, `0` offline), written by **`heatsvr.HEATGAME_LOGIN_CHN` and `heatsvr.HEATGAME_LOGOUT_CHN`** (called by LMSvr and LobbySvr on connections whose DSN points to `heatsvr`, e.g. `DSN = HeatSvr`). `HEATGAME_LOGOUT_CHN` also grants playtime gold on logout.
+Online-account state table in `heatsvr` (different schema from `authsvr.AuthLog`). One row per account (`chAccount` PK), tracking login/logout IP, connect/disconnect timestamps and online flag `nstat` (`1` = online, `0` = offline). Maintained by **`heatsvr.HEATGAME_LOGIN_CHN`** and **`heatsvr.HEATGAME_LOGOUT_CHN`**; `HEATGAME_LOGOUT_CHN` also credits playtime-based gold to `CharMain.nMoney` on logout.
 
-- This table has **no** `idx`, `chCharName` or `nlobbysvrid` column, so the inline `insert into authlog(chaccount, chcharname, ..., nlobbysvrid, chconnectip)` / `SELECT TOP 10 idx, ...` strings in `LobbySvr.exe` match **`authsvr.AuthLog`**, not this table. If executed on a connection defaulting to this 2014 `heatsvr` schema they fail with invalid-column errors (LobbySvr's ODBC wrapper returns a failure status cleanly rather than crashing).
+- This table has **no** `idx`, `chCharName` or `nlobbysvrid` columns — those columns belong to `authsvr.AuthLog`. Executing session SQL referencing `nlobbysvrid` against `heatsvr.AuthLog` raises an invalid-column error.
 
-- **Columns:** 7 | **Rows in 2014 backup:** 5,833
-- **Declared primary key:** `chAccount`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `AuthSvr.exe`, `LMSvr.exe`, `LobbySvr.exe`, `ServiceManager.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `HEATGAME_LOGIN_CHN`, `HEATGAME_LOGOUT_CHN`; binaries containing `EXEC` strings for one or more of those procs: `LMSvr.exe` (check DSN routing per proc — some procs live in another DB)
+- **Columns:** 7
+- **Declared primary key:** `chAccount` (`PK_AuthLog`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `chAccount` | `nvarchar(50)` | NOT NULL | — | PK | Account name (`nvarchar(50)`). **Primary key of this table** (one row per account, unlike `authsvr.AuthLog` which logs multiple session rows). |
+| `chAccount` | `nvarchar(50)` | NOT NULL | — | PK | Account name (`chAccount`, `nvarchar(50)`): primary key of this table — exactly one online-state row per account. |
 | `chConnectIP` | `varchar(32)` | NULL | — | — | Client IP address updated on every login and logout by `heatsvr.HEATGAME_LOGIN_CHN` / `HEATGAME_LOGOUT_CHN` (`varchar(32)`). |
 | `tConnect` | `datetime` | NOT NULL | — | — | Last login timestamp (`datetime`, `NOT NULL`, no default). Set to `GETDATE()` on login; on the `ELSE` insert branch of `HEATGAME_LOGOUT_CHN` set to logout time when no prior row exists. |
 | `tDisconnect` | `datetime` | NULL | — | — | Last logout timestamp (`datetime`, nullable, no default). `NULL` until first logout; updated to `GETDATE()` by `HEATGAME_LOGOUT_CHN` (note: online state is tracked by `nstat`, not by `tDisconnect = 0`). |
-| `nPayType` | `int` | NULL | `0` | — | Payment/billing type (`int`, default `0`). `0` on all non-NULL rows in backup (10 of 5,833 rows are `NULL`). Not modified by the login/logout procs. |
-| `nhy` | `int` | NULL | `0` | — | Billing/VIP flag mirror (`int`, default `0`). `0` on all non-NULL rows in backup (10 rows `NULL`); not written by the 1.6 login/logout procs. |
-| `nstat` | `int` | NOT NULL | `0` | — | Online session state maintained by `heatsvr.HEATGAME_LOGIN_CHN` / `HEATGAME_LOGOUT_CHN`: `1` = currently logged in / online (`16` rows in backup), `0` = logged out (`5,817` rows). Default `0`, `NOT NULL`. |
+| `nPayType` | `int` | NULL | `0` | — | Payment type code (`nPayType`, `int`, default `0`): payment/billing category code for the account session; nullable `int` with default `0`. |
+| `nhy` | `int` | NULL | `0` | — | Billing/VIP auxiliary flag (`nhy`, `int`, default `0`): auxiliary billing-related integer field (`0` default, no procedure writes it). |
+| `nstat` | `int` | NOT NULL | `0` | — | Online state flag (`nstat`, `int`, `NOT NULL`, default `0`): `1` = logged in / currently online (set by `HEATGAME_LOGIN_CHN`), `0` = logged out / offline (set by `HEATGAME_LOGOUT_CHN`). |
 
 ### gmacc
 
-GM (Game Master) account table. Stores GM login name (`accname`, PK), plaintext password (`accpass`), status/privilege code (`stat`, `0` on both rows) and GM display name (`Gname`). Not referenced by `LobbySvr.exe` SQL strings in the 1.6 binary — accessed by GM/admin tooling directly via SQL or not wired in this build.
+GM (Game Master) account table. Stores GM login name (`accname`, PK), plain-text password (`accpass`), status/privilege code (`stat`) and GM display name (`Gname`). Accessible directly via SQL for admin tooling.
 
-- **Columns:** 4 | **Rows in 2014 backup:** 2
-- **Declared primary key:** `accname`
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
+- **Columns:** 4
+- **Declared primary key:** `accname` (`PK_gmacc`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `accname` | `nvarchar(10)` | NOT NULL | — | PK | GM account login name (`accname`, `nvarchar(10)`). Primary key of GM account table (2 rows in backup). Not queried by 1.6 `LobbySvr.exe` SQL strings in `db.md` (standalone GM tool table). |
+| `accname` | `nvarchar(10)` | NOT NULL | — | PK | GM account name (`accname`, `nvarchar(10)`): primary key login identifier for a Game Master account. |
 | `accpass` | `nvarchar(10)` | NOT NULL | — | — | GM account password (`accpass`, `nvarchar(10)`). Plaintext credential column (actual passwords omitted from docs). |
-| `stat` | `smallint` | NOT NULL | `0` | — | GM account status / permission flag (`stat`, `smallint`, `NOT NULL`, default `0`). `0` on both rows in backup (status or privilege level code; no CHECK constraint). |
+| `stat` | `smallint` | NOT NULL | `0` | — | GM account status / permission code (`stat`, `smallint`, `NOT NULL`, default `0`): status or privilege-level code (`0` default). |
 | `Gname` | `nvarchar(20)` | NOT NULL | — | — | GM display name / nickname (`Gname`, `nvarchar(20)`, `NOT NULL`). Name shown for the GM account (`G` uppercase prefix). |
 
 ## Legacy Korean & Certificate Tables
 
 ### t_certificate
 
-Paid/certificate user status table. Referenced by `heatsvr` procs `GetCertificate`, `AppedCertificate` (neither `EXEC`ed by 1.6 binary strings — called externally/legacy) and **`HEATGAME_GET_GAMEROOM_CHN`** (executed by **`AuthSvr.exe`** via its `[ChnCertiDB] DSN = HeatSvr` connection, which targets `heatsvr` — but that proc's result is hardcoded to `100` at the end). Also `GetCertificate_test` points to non-existent `t_certificate_test`.
+Paid/certificate user status table. Referenced by `heatsvr` procedures `GetCertificate`, `AppedCertificate` and `HEATGAME_GET_GAMEROOM_CHN`. Note `HEATGAME_GET_GAMEROOM_CHN` unconditionally sets `@ReturnValue = 100` before its final `SELECT`, so it always returns `100`. Separately, `GetCertificate_test` references a `t_certificate_test` table.
 
-- **Columns:** 4 | **Rows in 2014 backup:** 588
+- **Columns:** 4
 - **Declared primary key:** None declared
-- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `AppedCertificate`, `GetCertificate`
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `tc_aid` | `int` | NOT NULL | — | — | Numeric account ID (`tc_aid`, `int`, `NOT NULL`). Numeric user identifier linked to `tc_user_id` (observed `124`–`481703` in backup). No PK declared. |
-| `tc_certificate` | `int` | NULL | — | — | Certificate / paid-user status flag (`tc_certificate`, `int`, nullable). `1` on all 588 rows in backup. Interpreted by `heatsvr.HEATGAME_GET_GAMEROOM_CHN`:<br />`1` = certified/paid user (checks `tc_room_expired_date` vs `GETDATE()`: future → `100`, past → `1` inside proc)<br />`2` = rejected / non-certified user (proc returns `0`)<br />`NULL` / other = returns `0`<br />However that proc ends with unconditional `set @ReturnValue = 100` (`--直接返回100`), so in this DB build it **always returns `100`** regardless of these values! |
+| `tc_aid` | `int` | NOT NULL | — | — | Numeric account ID (`tc_aid`, `int`, `NOT NULL`): numeric account identifier associated with `tc_user_id`. |
+| `tc_certificate` | `int` | NULL | — | — | Certificate / paid-user status code (`tc_certificate`, `int`): `1` = certified / paid user; `2` = rejected / non-certified user (`NULL` = unknown). Note that procedure `HEATGAME_GET_GAMEROOM_CHN` ends with an unconditional override setting its return value to `100`, so its `SELECT` result is always `100` regardless of this column. |
 | `tc_user_id` | `varchar(64)` | NOT NULL | — | — | User account ID string (`tc_user_id`, `varchar(64)`, `NOT NULL`). Key looked up by `GetCertificate` and `HEATGAME_GET_GAMEROOM_CHN` (`WHERE tc_user_id = @MemberID` / `@ID`). |
-| `tc_room_expired_date` | `datetime` | NULL | — | — | Paid certificate / room expiry timestamp (`tc_room_expired_date`, `datetime`, nullable). Non-NULL on all 588 backup rows (`2004-09-29` to `2004-09-30`). Compared with `GETDATE()` in proc (though overridden at end). Note `AppedCertificate` INSERT does not set it (only `AppedCertificate` inserts without it; rows here predate or came from external insert with expiry). |
+| `tc_room_expired_date` | `datetime` | NULL | — | — | Certificate / paid-room expiry date (`tc_room_expired_date`, `datetime`): optional expiry timestamp compared against `GETDATE()` in certificate check logic (nullable). |
 
 ### T_REJECT_QUEUE
 
-Rejected-user queue table. Consumed by `heatsvr.HEATGAME_GET_REJECTED_USER` (reads distinct `TC_USER_ID` into temp table, deletes from queue, returns IDs). Not called by `EXEC` strings in 1.6 server binaries (external billing/anti-addiction middleware hook).
+Rejected-user queue table. Consumed by `heatsvr.HEATGAME_GET_REJECTED_USER` (selects distinct `TC_USER_ID` into a temporary table, deletes them from the queue, and returns the IDs). Acts as an integration hook for external billing / anti-addiction middleware.
 
-- **Columns:** 3 | **Rows in 2014 backup:** 0
+- **Columns:** 3
 - **Declared primary key:** None declared
-- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `HEATGAME_GET_REJECTED_USER`
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
 | `IDX` | `int` | NOT NULL | — | — | Queue entry numeric ID (`IDX`, `int`, `NOT NULL`, not identity, no PK). Part of Korean billing reject-queue schema. |
-| `TC_USER_ID` | `varchar(64)` | NOT NULL | — | — | User ID to reject (`TC_USER_ID`, `varchar(64)`, `NOT NULL`). Read and deduplicated into temp table `##TMP_REJECT_QUEUE` by `heatsvr.HEATGAME_GET_REJECTED_USER`, which deletes matching rows from `T_REJECT_QUEUE` and returns the distinct user IDs (table empty in backup). |
-| `CREATE_DATE` | `datetime` | NOT NULL | — | — | Queue entry creation timestamp (`CREATE_DATE`, `datetime`, `NOT NULL`). Time the user ID was enqueued into the reject queue (table empty in backup). |
+| `TC_USER_ID` | `varchar(64)` | NOT NULL | — | — | Rejected user ID (`TC_USER_ID`, `varchar(64)`, `NOT NULL`): user identifier stored in the rejection queue; dequeued and returned by `HEATGAME_GET_REJECTED_USER`. |
+| `CREATE_DATE` | `datetime` | NOT NULL | — | — | Queue entry timestamp (`CREATE_DATE`, `datetime`, `NOT NULL`): time when the user ID was added to the rejection queue. |
 
 ### OGB_TB_LOGIN_LOG
 
-Legacy Korean OGB login log table in `heatsvr` (no PK). Same 5-column OGB layout as in `authsvr`. Unused by 1.6 Chinese server binaries.
+Legacy Korean OGB login log table in `heatsvr` (no PK). Same 5-column OGB layout as in `authsvr`; unused by 1.6 stored procedures.
 
-- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Columns:** 5
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | Record serial number (`decimal(18,0)`, `NOT NULL`). Numeric sequence identifier in the legacy Korean OGB login-log table (no PK declared; table empty in backup, 0 rows). |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | User/account ID string (`varchar(64)`, `NOT NULL`). Account login ID recorded by Korean OGB billing/auth gateway (not `authsvr.AccountMain` UTF-16 column directly; tables empty and unused by 1.6 CHN binaries). |
-| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`datetime`, `NOT NULL`). Time of login/logout event in the legacy OGB log table (empty in backup). |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP string (`varchar(20)`, `NOT NULL`). IP address of the user for the OGB login/logout record (empty table in backup). |
-| `status` | `int` | NULL | — | — | OGB billing/auth status code (`int`, nullable). Result/status code attached to the OGB gateway event (no CHECK constraint; tables empty in backup and not read/written by 1.6 CHN server SQL strings). |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB record serial number (`serial`, `decimal(18,0)`, `NOT NULL`): numeric sequence identifier for a row in a legacy OGB billing log table. |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB user ID string (`user_id`, `varchar(64)`, `NOT NULL`): account identifier string recorded by the legacy OGB gateway tables. |
+| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`time`, `datetime`, `NOT NULL`): date and time when the logged OGB login or logout event occurred. |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | User IP address string (`user_ip`, `varchar(20)`, `NOT NULL`): client IP text recorded for the legacy OGB gateway event. |
+| `status` | `int` | NULL | — | — | OGB status code (`status`, `int`): nullable integer status/result code recorded for a legacy OGB login or logout gateway event. |
 
 ### OGB_TB_LOGIN_LOGOUT_LOG
 
-Legacy Korean OGB login+logout log table in `heatsvr` (no PK). Same OGB schema; unused by 1.6 Chinese binaries.
+Legacy Korean OGB login+logout log table in `heatsvr` (no PK). Same OGB layout; unused by 1.6 stored procedures.
 
-- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Columns:** 5
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | Record serial number (`decimal(18,0)`, `NOT NULL`). Numeric sequence identifier in the legacy Korean OGB login-log table (no PK declared; table empty in backup, 0 rows). |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | User/account ID string (`varchar(64)`, `NOT NULL`). Account login ID recorded by Korean OGB billing/auth gateway (not `authsvr.AccountMain` UTF-16 column directly; tables empty and unused by 1.6 CHN binaries). |
-| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`datetime`, `NOT NULL`). Time of login/logout event in the legacy OGB log table (empty in backup). |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP string (`varchar(20)`, `NOT NULL`). IP address of the user for the OGB login/logout record (empty table in backup). |
-| `status` | `int` | NULL | — | — | OGB billing/auth status code (`int`, nullable). Result/status code attached to the OGB gateway event (no CHECK constraint; tables empty in backup and not read/written by 1.6 CHN server SQL strings). |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB record serial number (`serial`, `decimal(18,0)`, `NOT NULL`): numeric sequence identifier for a row in a legacy OGB billing log table. |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB user ID string (`user_id`, `varchar(64)`, `NOT NULL`): account identifier string recorded by the legacy OGB gateway tables. |
+| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`time`, `datetime`, `NOT NULL`): date and time when the logged OGB login or logout event occurred. |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | User IP address string (`user_ip`, `varchar(20)`, `NOT NULL`): client IP text recorded for the legacy OGB gateway event. |
+| `status` | `int` | NULL | — | — | OGB status code (`status`, `int`): nullable integer status/result code recorded for a legacy OGB login or logout gateway event. |
 
 ### OGB_TB_LOGOUT_LOG
 
-Legacy Korean OGB logout log table in `heatsvr` (no PK). Same OGB schema; unused by 1.6 Chinese binaries.
+Legacy Korean OGB logout log table in `heatsvr` (no PK). Same OGB layout; unused by 1.6 stored procedures.
 
-- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Columns:** 5
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | Record serial number (`decimal(18,0)`, `NOT NULL`). Numeric sequence identifier in the legacy Korean OGB login-log table (no PK declared; table empty in backup, 0 rows). |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | User/account ID string (`varchar(64)`, `NOT NULL`). Account login ID recorded by Korean OGB billing/auth gateway (not `authsvr.AccountMain` UTF-16 column directly; tables empty and unused by 1.6 CHN binaries). |
-| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`datetime`, `NOT NULL`). Time of login/logout event in the legacy OGB log table (empty in backup). |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP string (`varchar(20)`, `NOT NULL`). IP address of the user for the OGB login/logout record (empty table in backup). |
-| `status` | `int` | NULL | — | — | OGB billing/auth status code (`int`, nullable). Result/status code attached to the OGB gateway event (no CHECK constraint; tables empty in backup and not read/written by 1.6 CHN server SQL strings). |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB record serial number (`serial`, `decimal(18,0)`, `NOT NULL`): numeric sequence identifier for a row in a legacy OGB billing log table. |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB user ID string (`user_id`, `varchar(64)`, `NOT NULL`): account identifier string recorded by the legacy OGB gateway tables. |
+| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`time`, `datetime`, `NOT NULL`): date and time when the logged OGB login or logout event occurred. |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | User IP address string (`user_ip`, `varchar(20)`, `NOT NULL`): client IP text recorded for the legacy OGB gateway event. |
+| `status` | `int` | NULL | — | — | OGB status code (`status`, `int`): nullable integer status/result code recorded for a legacy OGB login or logout gateway event. |
 
-## Referenced by Binary but Missing from Backup
+## Referenced by Queries but Absent from `db/heatsvr_2014.bak`
 
-`LobbySvr.exe` contains a query for `medalbase`, but the table is absent from all four restored 2014 databases. Its known columns come from the SQL string in `LobbySvr.exe` (`Type` values inferred, nullability/PK/default unknown):
+Medal definition queries select from `medalbase` (`SELECT nMedalID, chMedalName, nType, nKind, nClass FROM medalbase`), but `medalbase` is absent from `db/heatsvr_2014.bak`. Column names come from that SQL column list; types below are marked `(inferred)` / `(unknown)` and `Null` is `unknown` / `未知` because there is no table catalog entry.
 
 ### medalbase
 
-Medal definition catalogue **queried by `LobbySvr.exe` but absent from `db/heatsvr_2014.bak`**. `LobbySvr.exe` has function `FUN_00431c52` executing `SELECT nMedalID, chMedalName, nType, nKind, nClass FROM medalbase` (string at `0x473b38`). `medalbase` is not among the user tables of any of the 4 restored databases, so its column types/defaults cannot be confirmed from backups — columns below are from the binary SQL string (types marked as inferred).
+Medal definition catalogue **referenced by the medal query SQL but not present in `db/heatsvr_2014.bak`**. Column names come from `SELECT nMedalID, chMedalName, nType, nKind, nClass FROM medalbase`. Because the table is not in `db/*_2014.bak`, exact column lengths, defaults and constraints cannot be confirmed from catalog metadata (types below are marked as inferred).
 
-- In 2014 `CharMedal` data, slot `00` is always `0` and slots `01`–`09` are `-1` for all characters, and `AddMedalFirstDay` does not insert medals. Deployments running medal awards need to provision `medalbase` separately.
+- Deployments that use medal definitions need to provide `medalbase` in `heatsvr`; `AddMedalFirstDay` inserts only reward-count tracking rows rather than creating medals.
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `nMedalID` | `int (inferred)` | unknown | — | — | Medal definition ID (`nMedalID`). Referenced by `CharMedal.nMedalID00`..`nMedalID09` (observed `0` in slot 00 and `-1` in slots 01–09 in 2014 data). Column list derived from `LobbySvr.exe` SQL `SELECT nMedalID, chMedalName, nType, nKind, nClass FROM medalbase`; table absent from 2014 `heatsvr` backup so exact type/values not observable from backup. |
-| `chMedalName` | `nvarchar/varchar (unknown)` | unknown | — | — | Medal display name (`chMedalName`). Selected by `LobbySvr.exe` (`SELECT nMedalID, chMedalName, ... FROM medalbase`). Table absent from 2014 backup — size/type not in binary string. |
-| `nType` | `int (inferred)` | unknown | — | — | Medal category/type code (`nType`). Part of `medalbase` SELECT list; exact value enum not pinned by binary SQL strings and table missing from backup. |
-| `nKind` | `int (inferred)` | unknown | — | — | Medal sub-kind code (`nKind`). Part of `medalbase` SELECT list; exact value enum unknown from missing table. |
-| `nClass` | `int (inferred)` | unknown | — | — | Medal class/group code (`nClass`). Part of `medalbase` SELECT list; exact value enum unknown from missing table. |
+| `nMedalID` | `int (inferred)` | unknown | — | — | Medal definition ID (`nMedalID`, `int` — inferred): medal identifier referenced by `CharMedal.nMedalID00`–`nMedalID09` slot columns. Column name comes from the medal query column list; type is inferred because the table is not present in the `db/*_2014.bak` set. |
+| `chMedalName` | `nvarchar/varchar (unknown)` | unknown | — | — | Medal display name (`chMedalName`, string type — length unknown): name/title of a medal definition. Column name is taken from the medal query's `SELECT` list; exact length/type cannot be verified without table metadata. |
+| `nType` | `int (inferred)` | unknown | — | — | Medal type/category code (`nType`, `int` — inferred): type classification field of a medal definition from the medal query column list. Exact enum values are not defined by SQL constraints. |
+| `nKind` | `int (inferred)` | unknown | — | — | Medal sub-kind code (`nKind`, `int` — inferred): sub-category code within a medal type from the medal query column list. |
+| `nClass` | `int (inferred)` | unknown | — | — | Medal class/group code (`nClass`, `int` — inferred): class or grouping code field of a medal definition from the medal query column list. |

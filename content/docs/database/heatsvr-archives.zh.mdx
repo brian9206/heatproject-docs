@@ -1,232 +1,225 @@
 ---
 title: "heatsvr — 刪除封存表"
-description: "`heatsvr` 的 CharMainLog、CharInvenLog、CharSkillLog、CharMedalLog 封存表與 DeleteCharWeekly 流程。"
+description: "`heatsvr` 的 CharMainLog、CharInvenLog、CharSkillLog 與 CharMedalLog 封存資料表。"
 ---
 
 <Callout type="warn" title="版本說明">
 
-本節內容以 2004 年外洩的 1.6 伺服器端版本為準（1.6-based 分析）。欄位定義與資料內容來自將 1.6 部署的 SQL Server 2014 備份（`db/*_2014.bak`）還原後匯出的 schema，並以 REA 對照 1.6 伺服器端二進位檔驗證。1.9 從未有公開外洩的伺服器端版本，因此本文件不涵蓋 1.9 的資料庫細節。
+本節以 **1.6 版為分析基礎**（源自 2004 年伺服器版本）記錄其 SQL Server 資料庫。資料表與預存程序定義來自將 `db/authsvr_2014.bak`、`db/heatsvr_2014.bak`、`db/heatsvrlog_2014.bak` 與 `db/upgradesvr_2014.bak`（SQL Server 2014 備份，內部版本 `782`）還原後匯出的結構中繼資料與 DDL。欄位可能值說明取自預存程序 SQL 主體、Schema 預設限制、延伸屬性與領域代碼值。**本文件刻意不包含即時資料內容或備份資料列數統計。** 1.9 從未有公開外流的伺服器端，因此不涵蓋 1.9 的資料庫細節。
 
 </Callout>
 
-1.6 伺服器刪除角色時不會立即從 `CharMain` 移除該列：
-1. `LobbySvr.exe` 處理刪除請求/最終確認流程（檢查 `nResult == 1` 且 `nConfirmFinal == 1`，回 `0x4226` 封包 `nResult = 1` 並中斷連線），接著呼叫 **`UpdateCharMainStat`** 並傳入 `@nStat = 1`。
-2. `UpdateCharMainStat` 將 `CharMain.nStat` 設為 `1`、`tDelete` 設為 `GETDATE()`，在 `ChangeCharStatLog` 寫入一筆稽核記錄，並把該角色在 `CharFriend` 中兩個方向的好友列全部刪除。
-3. 從此帳號角色清單（`... WHERE chaccount = N'%s' and nStat = 0`）、排行榜（`nStat = 0`）與 `GetExpOfAccount` 都不再看到該角色。
-4. 最後由 `DeleteCharWeekly`（二進位中無 `EXEC` 字串——由外部排程或手動執行）在**7 天寬限期**過後將它清除。
+本頁記錄 `heatsvr` 的四張角色刪除封存表：`CharMainLog`、`CharInvenLog`、`CharSkillLog` 與 `CharMedalLog`。這四張表全部由預存程序 **`DeleteCharWeekly`** 寫入（一般角色存檔程序不會寫入這些表）。
 
-### `DeleteCharWeekly` 的封存與清除步驟
+### 軟刪除與封存的生命週期
 
-以下是 `DeleteCharWeekly` 中的實際陳述式順序（沒有明確 `BEGIN TRANSACTION`——採自動認可執行）：
-1. `update charmain set tdelete = getdate() where nstat = 1 and tdelete = 0`——為還沒有刪除日期的 `nStat = 1` 列補上時間戳。
-2. 每個封存步驟共用的篩選條件：`where nstat = 1 and datediff(day, tdelete, getdate()) > '7 '`——已軟刪除**超過 7 天**的列。
-3. 依下列順序將符合條件的列複製到四張封存表（封存時間欄 `tdeletelog` 一律傳入 `getdate()`）：
-   - `CharMainLog`（複製 39 個角色欄位；省略 `nClanID`、`tClan`、`nClanStat` 與 `npaytime`、`npaymony`、`nHYstat`、`locktime`）
-   - `CharInvenLog`（從 `NewCharInven` 複製——含 `nitemID00`–`nitemID46`、`ncount`、`nCharID`、`chcharname`）
-   - `CharMedalLog`（程式寫作 `charmedallog`——`ncharid`、`chcharname`、`ncount` 與 `nMedalID00`–`nMedalID09`）
-   - `CharSkillLog`（從 `CharSkill` 複製——所有快速鍵、被動、已學技能 ID 與等級，以及 `ncharid`、`chcharname`）
-4. 最後再依序從來源表刪除這些角色：`charskill` → `charmedal` → `newcharinven` → `charmain`。
+SQL 層面的角色刪除以 `CharMain.nStat`、`CharMain.tDelete` 與 `DeleteCharWeekly` 分成兩階段進行：
 
-在 2014 備份中，**四張封存表的資料列數都恰好是 779 筆**，對應同一批 779 名被清掉的已刪除角色。
+1. **標記為軟刪除（`nStat = 1`）：** 透過 `UpdateCharMainStat`（傳入 `@nStat = 1`）執行狀態更新。該程序會執行：
+   - `update charmain set nStat = @nStat, tDelete = getdate() where chcharname = @chcharname`（注意：對任何 `@nStat` 值都會寫入 `tDelete`）
+   - 向 `ChangeCharStatLog(chcharname, nstat, ncharid, tchange)` 插入稽核列
+   - 從 `CharFriend` 刪除該角色在 `chcharname` 與 `chfriend` **兩個方向**的全部好友關係列。
+2. **軟刪除期間的可見性：** 以 `nStat = 0` 篩選的查詢（例如 `CharRankDay` 建立 `CharRankExp`／`CharRankKill` 時、`GetExpOfAccount`）不會看到該角色；但**未篩選 `nStat`** 的程序（例如 `GetTotalNumOfChar`、`GetExprankOfChar`，以及 `CharRankDay` 初次複製到 `CharRank` 時）在清除前仍會把它算入。
+3. **7 天寬限期時間補寫：** `DeleteCharWeekly` 先執行 `update charmain set tdelete = getdate() where nstat = 1 and tdelete = 0`，為所有 `nStat = 1` 但尚無刪除時間的列補上時間戳。
+4. **封存與實體刪除：** `DeleteCharWeekly` 篩選符合 `nstat = 1 and datediff(day, tdelete, getdate()) > '7 '` 的 `CharMain` 列（字串字面 `'7 '` 隱含轉換為數值 `7`），接著：
+   - 把資料複製到 `charmainlog`、`charinvenlog`、`charmedallog` 與 `charskilllog`（並以 `getdate()` 寫入 `tdeletelog`），
+   - 再從 `charskill`、`charmedal`、`newcharinven` 與 `charmain` 刪除對應 `nCharID` 的列。
 
-| 封存表 | 來源資料表 | 2014 備份中的列數 | 程序中的來源 `DELETE` 目標 |
-| --- | --- | --- | --- |
-| `CharMainLog` | `CharMain` | 779 | `charmain` |
-| `CharInvenLog` | `NewCharInven` | 779 | `newcharinven` |
-| `CharMedalLog` | `CharMedal` (`charmedallog` in proc) | 779 | `charmedal` |
-| `CharSkillLog` | `CharSkill` | 779 | `charskill` |
+<Callout type="info" title="封存表的結構與行為重點">
+
+- **沒有明確交易包裝：** `DeleteCharWeekly` 的主體沒有 `BEGIN TRAN`，在 SQL Server 自動認可（auto-commit）模式下逐句執行；子表的 `INSERT ... SELECT` 都以 `nCharID IN (SELECT nCharID FROM charmain WHERE ...)` 篩選，直到最後一步才刪除 `charmain` 母表列。
+- **欄位差異：** `CharMainLog` 比 `CharMain` 少了 7 個欄位（`nClanID`、`tClan`、`nClanStat`、`npaytime`、`npaymony`、`nHYstat`、`locktime`），多了 `nIdx`（`IDENTITY` 主鍵）與 `tDeleteLog`。雖然 `CharMainLog` 的 schema 中有 `tDelete` 欄，但 `DeleteCharWeekly` 的 INSERT 清單**省略了 `tDelete`**——因此封存列的 `tDelete` 是預設值 `0`（`1900-01-01`），真正的封存時間存在 `tDeleteLog`。
+- **此程序不清理 `charfriend`：** 好友關係的刪除發生在 `UpdateCharMainStat`（軟刪除當下），不在 `DeleteCharWeekly` 內。
+
+</Callout>
 
 ## 封存資料表欄位定義
 
 ### CharMainLog
 
-從 `CharMain` 清除的角色主檔封存表。由 `DeleteCharWeekly` 寫入（`insert into charmainlog ... select ... from charmain where nstat = 1 and datediff(day, tdelete, getdate()) > 7`），寫入後隨即從 `CharMain` 刪除原列。
+從 `CharMain` 封存的角色主表歷史紀錄。由 `DeleteCharWeekly` 透過 `insert into charmainlog (...39 個欄位...) select ..., getdate() from charmain where nstat = 1 and datediff(day, tdelete, getdate()) > '7 '` 在實體刪除 `CharMain` 列之前寫入。
 
-- 與 `CharMain` 相比，`CharMainLog` 少了 7 個欄位（公會連結欄 `nClanID`、`tClan`、`nClanStat`，以及計費/鎖定欄 `npaytime`、`npaymony`、`nHYstat`、`locktime`），多了 `nIdx`（自動遞增主鍵）與 `tDeleteLog`（封存時間），並保留原 `tDelete`。非預設的欄位排序規則（Collation）已標註在下表中。
+- 相較於 `CharMain`（46 欄），`CharMainLog` 有 41 欄：schema 層面少 7 個欄位（`nClanID`、`tClan`、`nClanStat`、`npaytime`、`npaymony`、`nHYstat`、`locktime`），多 `nIdx`（`IDENTITY` 主鍵）與 `tDeleteLog`。而 `DeleteCharWeekly` 的 INSERT 清單中也省略了 `tDelete`（因此 `tDelete` 得到預設值 `0`），改由 `tdeletelog` 寫入 `getdate()`。非預設字元排序規則（collation）欄位已在下方欄位表中標註。
 
-- **欄位數:** 41 | **2014 備份中的列數:** 779
-- **Schema 宣告的主鍵:** `nIdx`
-- **非主鍵索引（非唯一）:** `IX_CharMainLog` (`nIdx`, `chcharname`, `chaccount`, `nStat`)
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`DeleteCharWeekly`
+- **欄位數:** 41
+- **Schema 宣告的主鍵:** `nIdx` (`PK_CharMainLog`, CLUSTERED)
+- **非主鍵索引:** `IX_CharMainLog` (`nIdx`, `chcharname`, `chaccount`, `nStat`, NONCLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 封存列 ID 與主鍵（備份 779 筆——由 `DeleteCharWeekly` 從 `CharMain` 封存的已刪除角色）。 |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | 封存列主鍵（`nIdx`，`int IDENTITY(1,1)`）：已刪除角色封存至 `CharMainLog` 時指派的自動遞增代理主鍵。 |
 | `nCharID` | `int` | NULL | — | — | 已刪除角色原本的 `nCharID`（`int`，允許 `NULL`——由 `DeleteCharWeekly` 從 `CharMain` 複製），保留原角色 ID 供查閱。 |
 | `chcharname` | `nvarchar(50)` | NOT NULL | `N'noname'` | — | 封存的角色名稱（`chcharname`，`nvarchar(50)`，預設 `N'noname'`）。字元排序規則為 `Chinese_Taiwan_Stroke_CI_AS`（與其他欄位的 Korean 排序規則混用）。<br />**Collation（排序規則）：** `Chinese_Taiwan_Stroke_CI_AS` |
-| `chaccount` | `nvarchar(50)` | NOT NULL | `N'noname'` | — | 帳號名稱字串（`chaccount`，多為 `nvarchar(50)`）。邏輯上對應 `AccountMain.chAccountName`（無 FK 限制）。<br />**Collation（排序規則）：** `Chinese_Taiwan_Stroke_CI_AS` |
-| `tcreatetime` | `smalldatetime` | NULL | — | — | 建立時間（`smalldatetime`/`datetime`）。在 `AccountMain` 為帳號建立時間（備份介於 `2004-09-22` 至 `2006-04-11`，非 `NULL`）；在角色表中為從 `CharMain` 複製的角色建立時間。 |
-| `nNationType` | `int` | NULL | — | — | 國家陣營。`1` = Kronoc、`2` = Cinor（`0` 只是 client 建立畫面的未選狀態，client 拒絕送出；備份資料只有 `1` 或 `2`）。 |
-| `nSexType` | `int` | NULL | — | — | 建立角色時選擇的性別：`0` 或 `1`。伺服器原樣儲存與回傳；與制服款式 `nKind` 有 1:1 對應（全部 6,365 個角色中 `0` ↔ `nKind = 0`、`1` ↔ `nKind = 1`）。 |
-| `nHeadType` | `int` | NULL | — | — | 建立角色畫面選擇的頭部外觀選項 ID。非負整數選項編號（備份觀測值 `0`–`15`）。 |
-| `nBodyType` | `int` | NULL | — | — | 建立畫面選擇的身體外觀選項 ID。觀測值為 `0`（5,235 筆）與 `1`（1,130 筆）。 |
-| `nHP` | `int` | NULL | — | — | 舊版 HP 欄位。1.6 `CharMain` 備份中全部為 `0`；改名時由 `CharNameChangeSP` 與 `CharNameChangeNOSP` 重設為 `0`。以 `nHP` 名稱傳給 client（在大廳中並非即時戰鬥血量）。 |
-| `nSpeed` | `int` | NULL | — | — | 舊版速度數值。備份中全部為 `NULL`；只有 `ServiceManager.exe` 會讀取（1.6 `LobbySvr.exe` 的 `charmain` SELECT 清單未包含此欄）。 |
-| `nclass` | `int` | NULL | — | — | 舊版職業/類型代碼。`CharMain` 備份中 6,358 筆為 `NULL`、7 筆為 `0`。較新版 client 會顯示 `nClasstTnkl` 欄位；1.6 伺服器不傳送此值。 |
-| `nclasslevel` | `int` | NULL | — | — | 舊版職業等級。`CharMain` 備份中 6,358 筆為 `NULL`、7 筆為 `0`。較新版 client 會顯示 `nClassLvTnkl`；1.6 伺服器不傳送此值。 |
-| `nExp` | `int` | NULL | — | — | 累積經驗值（`nExp`）。`CharMain` 預設值 `6000`。`UpdateCharMainExp` 累加差值、`UpdateCharMain` 直接覆寫。商店以 `ItemBase.nMinExp` 門檻檢查（`0`、`148233`、`4107306`）。觀測範圍 `0`–`48,046,511`。 |
-| `nKillNum` | `int` | NULL | — | — | 累積擊殺數（`nKillNum`）。非負整數；EXP 排行榜中為第二排序鍵（`DESC`），擊殺排行榜中為主排序欄位。 |
-| `nDeadNum` | `int` | NULL | — | — | 累積死亡數（`nDeadNum`）。非負整數；排行榜的第三排序鍵（`ASC`，死亡越少越前面）。 |
-| `nMoney` | `int` | NULL | — | — | 遊戲金幣餘額（`nMoney`）。非負整數（遊戲時間獎金預存程序 `heatsvr.HEATGAME_LOGOUT_CHN` 內上限為 `2,000,000,000`）。對局賺取、商店購買扣除（出售退回 `nPrice / 2`）。 |
-| `nRemainSkillSelect` | `int` | NULL | — | — | 剩餘技能選擇次數。備份中全部為 `NULL`（包含在 SQL SELECT 清單中，但 1.6 寫入流程未填入數值）。 |
-| `nRemainSkillpoint` | `int` | NULL | — | — | 尚未分配的技能點數（不同表中拼寫為 `nRemainSkillpoint` 或 `nRemainSkillPoint`）。非負整數（多數為 `0`，少數為 `1`、`2` 或 `NULL`）。以 `nRemainSkillPoint` 傳給 client。 |
-| `nRank` | `int` | NULL | — | — | 從 `CharMain.nRank` 封存的 EXP 排名（`int`，允許 `NULL`）。封存當下的名次快照（`0` 未排名或正整數名次）。 |
-| `nTotalRank` | `int` | NULL | — | — | 總排行名次快照（`nTotalRank`），從 `CharMain.nTotalRank` 複製（幾乎全為 `0`，少數舊列為 `NULL`；此欄允許 `NULL`）。 |
-| `nFacetype` | `int` | NULL | — | — | 建立畫面選擇的臉型外觀選項 ID。非負整數選項編號（觀測值 `0`–`4`）。 |
-| `nHairtype` | `int` | NULL | — | — | 建立畫面選擇的髮型外觀選項 ID。非負整數選項編號（觀測值 `0`–`4`）。 |
-| `nPlayRound` | `int` | NULL | — | — | 遊玩回合數（`nPlayRound`）。角色/排行榜表上的累積非負整數（觀測 `0`–`1,702`）。 |
-| `nPlayAlive` | `int` | NULL | — | — | 角色/排行榜表的累積存活遊玩計數（`nPlayAlive`）——由對局累加的非負整數（`CharMain` 預設 `0`）。由 `CharRankDay` 從 `CharMain.nPlayAlive` 複製到排行榜表。（與 `GameLog.nPlayAlive` 為單場 `0`/`1` 旗標不同。） |
-| `nHeadShot` | `int` | NULL | — | — | 爆頭擊殺數（`nHeadShot`）。角色/排行榜表中為由 `UpdateRank`（`0x3022`）累加的次數；在 `heatsvrlog.GameLog` 中為單場次數（非負整數）。 |
-| `nFirstKill` | `int` | NULL | — | — | 首殺次數（`nFirstKill`，每回合第一個擊殺）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`20`）。 |
-| `nFirstDead` | `int` | NULL | — | — | 首死次數（`nFirstDead`，每回合第一個陣亡）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`20`）。 |
-| `nDoubleKill` | `int` | NULL | — | — | 雙殺次數（`nDoubleKill`）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`22`）。 |
-| `nMultiKill` | `int` | NULL | — | — | 連殺次數（`nMultiKill`）。角色表為累積值；`GameLog` 為單場值（觀測 `0`–`20`）。 |
-| `nUnbelievable` | `int` | NULL | — | — | 「Unbelievable」高連殺次數（`nUnbelievable`）。多為 `0` 或正整數（觀測 `0`–`29`）；另有 2,743 筆 `CharMain` 資料為 `-1`（舊版哨兵值）。 |
-| `nBombPlant` | `int` | NULL | — | — | 裝置炸彈次數（`nBombPlant`）。多為 `0` 或正整數（觀測 `0`–`8`）；另有 2,751 筆 `CharMain` 資料為 `-1`（舊版哨兵值）。 |
-| `nBombDefused` | `int` | NULL | — | — | 拆除炸彈次數（`nBombDefused`）。非負整數（角色累積觀測 `0`–`19`，`GameLog` 單場觀測 `0`–`4`）。 |
-| `nSuicide` | `int` | NULL | — | — | 自殺次數（`nSuicide`）。非負整數（累積觀測 `0`–`19`，`GameLog` 單場觀測 `0`–`11`）。 |
-| `nTeamKill` | `int` | NULL | — | — | 誤殺隊友次數（`nTeamKill`）。非負整數（累積觀測 `0`–`13`）。 |
-| `tGameTime` | `int` | NULL | — | — | 從 `CharMain.tGameTime` 複製到角色排行/封存快照表的累積遊戲時間計數（單位：分鐘，`CharMain` 中為 `0`–`28,198`）。 |
+| `chaccount` | `nvarchar(50)` | NOT NULL | `N'noname'` | — | 帳號名稱字串（`chaccount`）：角色所屬的帳號，邏輯上對應 `AccountMain.chAccountName`（無 FK 限制）。<br />**Collation（排序規則）：** `Chinese_Taiwan_Stroke_CI_AS` |
+| `tcreatetime` | `smalldatetime` | NULL | — | — | 建立時間（`tcreatetime`／`tCreateTime`，日期時間型別）：帳號或角色建立時的時間戳記。 |
+| `nNationType` | `int` | NULL | — | — | 國家陣營（`nNationType`）：`1` = Kronoc、`2` = Cinor。（`0` 只是 client 建立畫面的未選狀態，建立時會被拒絕。） |
+| `nSexType` | `int` | NULL | — | — | 性別選項（`nSexType`）：`0` 或 `1`，儲存後原樣使用；對應制服物品款式 `ItemBase.nKind`（`0` 對應 `nKind = 0` 制服，`1` 對應 `nKind = 1`）。 |
+| `nHeadType` | `int` | NULL | — | — | 頭部外觀選項 ID（`nHeadType`）：建立角色時選擇的非負整數選項編號。 |
+| `nBodyType` | `int` | NULL | — | — | 身體外觀選項 ID（`nBodyType`）：非負整數的身體外觀選項編號（`0` 或 `1` 選擇值）。 |
+| `nHP` | `int` | NULL | — | — | 舊版 HP 欄位（`nHP`）：整數，預設 `0`；改名程序會將其重設為 `0`。在角色資訊中以 `nHP` 傳送，而非作為大廳中的即時戰鬥血量。 |
+| `nSpeed` | `int` | NULL | — | — | 舊版移動速度欄（`nSpeed`）：允許 `NULL` 的 `int`，無預設值；角色存檔預存程序不會寫入此欄。 |
+| `nclass` | `int` | NULL | — | — | 舊版職業／類型代碼（`nclass`）：允許 `NULL` 的 `int`，無預設值；角色存檔程序未填入的舊版職業欄。 |
+| `nclasslevel` | `int` | NULL | — | — | 舊版職業等級欄（`nclasslevel`）：允許 `NULL` 的 `int`，無預設值；與 `nclass` 對應的舊版欄位。 |
+| `nExp` | `int` | NULL | — | — | 累積經驗值（`nExp`）：由對局獎勵累加的非負 `int`。`CharMain` 的 schema 預設值為 `6000`；`UpdateCharMainExp` 會累加差值，`UpdateCharMain` 則直接覆寫。購買或裝備物品時會與 `ItemBase.nMinExp` 比對。 |
+| `nKillNum` | `int` | NULL | — | — | 累積擊殺數（`nKillNum`）：非負 `int`。在擊殺排行榜為主排序欄位，在 EXP 排行榜為 `nExp` 之後的 tie-breaker。 |
+| `nDeadNum` | `int` | NULL | — | — | 累積死亡數（`nDeadNum`）：非負 `int`。排行榜以 `nDeadNum ASC` 作最後 tie-breaker（死亡較少者排名較前）。 |
+| `nMoney` | `int` | NULL | — | — | 遊戲金幣餘額（`nMoney`）：非負 `int` 貨幣數量。透過對局獲得、商店購買扣除；出售物品退回物品價格的一半（`nPrice / 2`）。 |
+| `nRemainSkillSelect` | `int` | NULL | — | — | 剩餘技能選擇次數（`nRemainSkillSelect`）：允許 `NULL` 的 `int`，包含在角色 SQL 欄位清單中，但存檔程序未填入數值。 |
+| `nRemainSkillpoint` | `int` | NULL | — | — | 尚未分配的技能點數（`nRemainSkillpoint`／`nRemainSkillPoint`——不同表中大小寫不同）：代表剩餘可分配技能點數的非負 `int`。 |
+| `nRank` | `int` | NULL | — | — | 封存的 EXP 排名位置（`nRank`，`int`，可為 `NULL`）：由 `DeleteCharWeekly` 封存角色時從 `CharMain.nRank` 複製（`0` = 未排名／未配置名次，正整數 = 排名位置）。 |
+| `nTotalRank` | `int` | NULL | — | — | 總排行快照（`nTotalRank`）：角色封存時從 `CharMain.nTotalRank` 複製的 `int` 可空欄位。 |
+| `nFacetype` | `int` | NULL | — | — | 臉型外觀選項 ID（`nFacetype`）：建立角色時選擇的非負整數選項編號。 |
+| `nHairtype` | `int` | NULL | — | — | 髮型外觀選項 ID（`nHairtype`）：建立角色時選擇的非負整數選項編號。 |
+| `nPlayRound` | `int` | NULL | — | — | 遊玩回合數（`nPlayRound`）：隨對局累加的非負 `int` 回合次數。 |
+| `nPlayAlive` | `int` | NULL | — | — | 存活遊玩計數（`nPlayAlive`）：在角色與排行榜表中為累加的非負 `int` 計數（注意：在 `GameLog` 中此欄改為 `0`/`1` 旗標）。 |
+| `nHeadShot` | `int` | NULL | — | — | 爆頭擊殺計數（`nHeadShot`）：非負 `int`。在角色表中為累積值，在 `GameLog` 中為單場數值。 |
+| `nFirstKill` | `int` | NULL | — | — | 首殺計數（`nFirstKill`，每回合第一個擊殺）：非負 `int`。在角色表中為累積值，在 `GameLog` 中為單場數值。 |
+| `nFirstDead` | `int` | NULL | — | — | 首死計數（`nFirstDead`，每回合第一個陣亡）：非負 `int`。在角色表中為累積值，在 `GameLog` 中為單場數值。 |
+| `nDoubleKill` | `int` | NULL | — | — | 雙殺計數（`nDoubleKill`）：非負 `int`。在角色表中為累積值，在 `GameLog` 中為單場數值。 |
+| `nMultiKill` | `int` | NULL | — | — | 連殺計數（`nMultiKill`）：非負 `int`。在角色表中為累積值，在 `GameLog` 中為單場數值。 |
+| `nUnbelievable` | `int` | NULL | — | — | 「Unbelievable」高連殺計數（`nUnbelievable`）：整數連殺次數計數器（`0` 或正整數）。 |
+| `nBombPlant` | `int` | NULL | — | — | 裝置炸彈計數（`nBombPlant`）：記錄埋設炸彈目標行動次數的整數計數器（`0` 或正整數）。 |
+| `nBombDefused` | `int` | NULL | — | — | 拆除炸彈計數（`nBombDefused`）：記錄拆除炸彈次數的非負 `int` 計數器。 |
+| `nSuicide` | `int` | NULL | — | — | 自殺次數計數（`nSuicide`）：記錄自殺死亡次數的非負 `int`。 |
+| `nTeamKill` | `int` | NULL | — | — | 隊殺次數計數（`nTeamKill`）：記錄擊殺友方玩家次數的非負 `int`。 |
+| `tGameTime` | `int` | NULL | — | — | 封存的遊戲時間計數（`tGameTime`，`int`，可為 `NULL`）：角色列封存時從 `CharMain.tGameTime` 複製的累積遊戲時間計數值。 |
 | `nStat` | `int` | NULL | — | — | 從 `CharMain` 封存的 `nStat`（通常為 `1`，因 `DeleteCharWeekly` 只封存 `nstat = 1` 的角色；此封存欄允許 `NULL` 且無預設值）。 |
-| `nWin` | `int` | NULL | — | — | 獲勝次數（`nWin`，來自 `0x3022` UpdateRank 的 `nWinCount`）。非負整數；`CharMain`/`CharRank` 預設為 `0`。 |
-| `nLose` | `int` | NULL | — | — | 落敗次數（`nLose`，來自 `0x3022` UpdateRank 的 `nLoseCount`）。非負整數；`CharMain`/`CharRank` 預設為 `0`。 |
-| `tDelete` | `smalldatetime` | NOT NULL | `0` | — | 從 `CharMain.tDelete` 複製過來的原軟刪除時間戳記（在列被從 `CharMain` 實體刪除前複製）。`smalldatetime`，預設 `0`。 |
+| `nWin` | `int` | NULL | — | — | 獲勝計數（`nWin`）：非負 `int` 獲勝次數（在 `CharMain` 與 `CharRank` 上預設為 `0`）。 |
+| `nLose` | `int` | NULL | — | — | 落敗計數（`nLose`）：非負 `int` 落敗次數（在 `CharMain` 與 `CharRank` 上預設為 `0`）。 |
+| `tDelete` | `smalldatetime` | NOT NULL | `0` | — | 軟刪除時間欄（`tDelete`，`smalldatetime`，預設 `0` 即 `1900-01-01`）。注意 `DeleteCharWeekly` 的 `INSERT INTO charmainlog(...)` 欄位清單**省略了 `tDelete`**，因此由該程序寫入的封存列會得到預設值 `0` 而非原本 `CharMain.tDelete`（封存時間改記錄在 `tDeleteLog`）。 |
 | `tDeleteLog` | `smalldatetime` | NOT NULL | `0` | — | `DeleteCharWeekly` 將此列封存進 `*Log` 表的時間（`smalldatetime`，預設 `0` 即 `1900-01-01`）。在 `tDelete` 超過 7 天執行封存時以 `GETDATE()` 寫入。 |
 
 ### CharInvenLog
 
-由 `DeleteCharWeekly` 清除角色的物品欄封存表。物品格與 `NewCharInven` 相同（47 格 `nitemID00`–`nitemID46` 加 `ncount`），另有 `nIdx`（主鍵）、`tDeleteLog`（封存時間）、`nCharID` 與 `chcharname`。
+由 `DeleteCharWeekly` 清除的角色物品欄封存表。與 `NewCharInven` 同樣具有 47 個物品格欄 `nitemID00`–`nitemID46` 與 `ncount`，並增加 `nIdx`（PK）、`tDeleteLog`（封存時間）、`nCharID` 與 `chcharname`。
 
-- **欄位數:** 52 | **2014 備份中的列數:** 779
-- **Schema 宣告的主鍵:** `nIdx`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`DeleteCharWeekly`
+- **欄位數:** 52
+- **Schema 宣告的主鍵:** `nIdx` (`PK_CharInvenLog`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 封存主鍵（備份 779 筆）。由 `DeleteCharWeekly` 在 7 天寬限期後清除角色時封存的物品欄。 |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | 封存列主鍵（`nIdx`，`int IDENTITY(1,1)`）：自動遞增代理鍵，識別每一筆封存物品紀錄。 |
 | `tDeleteLog` | `smalldatetime` | NOT NULL | `0` | — | 封存時間（`tDeleteLog`，`smalldatetime`，預設 `0`）。`DeleteCharWeekly` 將物品欄複製進 `CharInvenLog` 時設為 `GETDATE()`。 |
 | `nCharID` | `int` | NOT NULL | `-1` | — | 封存的角色數值 ID（`nCharID`，schema 預設 `-1`）。由 `DeleteCharWeekly` 從 `NewCharInven.nCharID` 複製，供與 `CharMainLog` 對照。 |
 | `chcharname` | `nvarchar(50)` | NOT NULL | `N'noname'` | — | 封存的角色名稱（`chcharname`，`nvarchar(50)`，預設 `N'noname'`）。由 `DeleteCharWeekly` 從 `NewCharInven.chcharname` 複製。 |
 | `ncount` | `int` | NOT NULL | `-1` | — | 從 `NewCharInven` 複製的 `ncount` 欄位數值（啟用角色為 `30`；此封存表 schema 預設為 `-1`）。 |
-| `nitemID00` | `int` | NOT NULL | `-1` | — | 裝備格 `0`——近戰/小刀格（`nitemID00`）（封存值）。只能放 `ItemBase.nType = 0` 的物品（`N-9` ID `0`——`NewCharInven` 全部 6,365 筆皆為 `0`）。第 `0` 格小刀不能透過物品移動指令換走（處理函式 `FUN_0041e7cb` 拒絕移動第 `0` 格）。Schema 預設 `-1`。 |
-| `nitemID01` | `int` | NOT NULL | `-1` | — | 裝備格 `1`——副武器格（`nitemID01`）（封存值）。只能放 `ItemBase.nType = 1` 的物品（手槍/散彈槍）；`-1` = 無裝備。值為 `ItemBase.nID`（觀測如 `12` `ES92F`、`21` `SFAS-12`、`16` `Grock17`、`4` `SR590F` 等）。預設 `-1`。 |
-| `nitemID02` | `int` | NOT NULL | `-1` | — | 裝備格 `2`——主武器格（`nitemID02`）（封存值）。只能放 `ItemBase.nType = 2` 的武器（步槍、衝鋒槍、狙擊槍、機槍）；`-1` = 未裝備（備份有 `1,754` 筆為 `-1`）。觀測 ID 如 `13` `EK21`、`51` `G1A1`、`14` `M16F2`、`52` `NP5KDH`。預設 `-1`。 |
-| `nitemID03` | `int` | NOT NULL | `-1` | — | 裝備格 `3`——手榴彈/投擲武器格（`nitemID03`）（封存值）。只能放 `ItemBase.nType = 3` 的物品：`-1` = 空（5,847 筆）、`7` = `G61` 手榴彈（443 筆）、`8` = `FB5` 閃光彈（75 筆）。預設 `-1`。 |
-| `nitemID04` | `int` | NOT NULL | `-1` | — | 裝備格 `4`——制服/角色外觀格（`nitemID04`）（封存值）。只能放 `ItemBase.nType = 4` 的物品：ID `1000`–`1015`（如 `1001` `Base_cc1` 對應 Kronoc、`1000` `Base_cc0` 對應 Cinor）。該制服的 `ItemBase.nKind` 與角色 `nSexType` 1:1 吻合。換入第 `4` 格時也會檢查制服款式相容性。Schema 預設 `-1`（實際資料皆為 `1000`–`1015`）。 |
-| `nitemID05` | `int` | NOT NULL | `-1` | — | 保留裝備格 `5`（`nitemID05`）（封存值）。因格位編號 `< 7`，移動檢查會要求物品 `ItemBase.nType = 5`，但 `ItemBase` 中沒有任何 `nType = 5` 的物品——因此備份全部 6,365 筆都是 `-1`（空）。預設 `-1`。 |
-| `nitemID06` | `int` | NOT NULL | `-1` | — | 保留裝備格 `6`（`nitemID06`）（封存值）。因格位編號 `< 7`，移動檢查會要求物品 `ItemBase.nType = 6`，但 `ItemBase` 中沒有任何 `nType = 6` 的物品——因此備份全部 6,365 筆都是 `-1`（空）。預設 `-1`。 |
-| `nitemID07` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `7`（`nitemID07`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 常見存放如 `7`（`G61`）、`8`（`FB5`）、`12`（`ES92F`）等物品。 |
-| `nitemID08` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `8`（`nitemID08`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 常見存放如 `7`（`G61`）、`8`（`FB5`）、`12`（`ES92F`）等物品。 |
-| `nitemID09` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `9`（`nitemID09`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 常見存放如 `7`（`G61`）、`8`（`FB5`）、`12`（`ES92F`）等物品。 |
-| `nitemID10` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `10`（`nitemID10`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 常見存放如 `7`（`G61`）、`8`（`FB5`）、`12`（`ES92F`）等物品。 |
-| `nitemID11` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `11`（`nitemID11`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID12` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `12`（`nitemID12`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID13` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `13`（`nitemID13`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID14` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `14`（`nitemID14`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID15` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `15`（`nitemID15`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID16` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `16`（`nitemID16`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID17` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `17`（`nitemID17`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID18` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `18`（`nitemID18`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID19` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `19`（`nitemID19`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID20` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `20`（`nitemID20`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID21` | `int` | NOT NULL | `-1` | — | 物品欄背包格 `21`（`nitemID21`）（封存值）——一般物品存放格。可放任意 `ItemBase.nID` 或 `-1`（空，預設 `-1`）。商店購買的物品會自動放入 `7`–`21` 範圍內第一個空格（`FUN_004124e1` 跳過 `< 7` 與 `> 0x15` = `21` 的格位）。 |
-| `nitemID22` | `int` | NOT NULL | `-1` | — | 延伸背包格 `22`（`nitemID22`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 另有 266 筆存 `-255`（特殊標記哨兵值）。 |
-| `nitemID23` | `int` | NOT NULL | `-1` | — | 延伸背包格 `23`（`nitemID23`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 備份中多為 `-1`。 |
-| `nitemID24` | `int` | NOT NULL | `-1` | — | 延伸背包格 `24`（`nitemID24`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 備份中多為 `-1`。 |
-| `nitemID25` | `int` | NOT NULL | `-1` | — | 延伸背包格 `25`（`nitemID25`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 備份中多為 `-1`。 |
-| `nitemID26` | `int` | NOT NULL | `-1` | — | 延伸背包格 `26`（`nitemID26`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 備份中多為 `-1`。 |
-| `nitemID27` | `int` | NOT NULL | `-1` | — | 延伸背包格 `27`（`nitemID27`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 備份中多為 `-1`。 |
-| `nitemID28` | `int` | NOT NULL | `-1` | — | 延伸背包格 `28`（`nitemID28`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 備份中多為 `-1`。 |
-| `nitemID29` | `int` | NOT NULL | `-1` | — | 延伸背包格 `29`（`nitemID29`）（封存值）——超出商店購買自動放入的 `7`–`21` 範圍，但仍在 LobbySvr inline `update newcharinven` 寫入的 `00`–`29`（`ncount = 30`）範圍內。值為 `-1`（空）或 `ItemBase.nID`（預設 `-1`）。 備份中多為 `-1`。 |
-| `nitemID30` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `30`（`nitemID30`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID31` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `31`（`nitemID31`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID32` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `32`（`nitemID32`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID33` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `33`（`nitemID33`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID34` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `34`（`nitemID34`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID35` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `35`（`nitemID35`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID36` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `36`（`nitemID36`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID37` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `37`（`nitemID37`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID38` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `38`（`nitemID38`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID39` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `39`（`nitemID39`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID40` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `40`（`nitemID40`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID41` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `41`（`nitemID41`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID42` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `42`（`nitemID42`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID43` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `43`（`nitemID43`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID44` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `44`（`nitemID44`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID45` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `45`（`nitemID45`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
-| `nitemID46` | `int` | NOT NULL | `-1` | — | 額外 DB 欄位格 `46`（`nitemID46`）（封存值）——超出 30 個有效格（`ncount = 30`）的資料庫實體欄位。LobbySvr 載入器雖會讀取全部 47 個欄位（`00`–`46` 載入 `0x2f` = 47 格的結構陣列），**但** 1.6 的 inline `update newcharinven` 只寫入 `00`–`29`（`UpdateCharInven` 預存程序更只更新 `00`–`20`）。因此 `NewCharInven` 備份全部 6,365 筆皆為 `-1`（預設 `-1`）。 |
+| `nitemID00` | `int` | NOT NULL | `-1` | — | 裝備格 `0`（`nitemID00`）：近戰／小刀格。只能放 `ItemBase.nType = 0` 的物品（`N-9`，即 `ItemBase.nID = 0`）。此格不能由物品移動操作直接換出；schema 預設值為 `-1`。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID01` | `int` | NOT NULL | `-1` | — | 裝備格 `1`（`nitemID01`）：副武器格。存放 `ItemBase.nType = 1`（手槍或散彈槍）物品的 `ItemBase.nID`，`-1` 代表未裝備。預設值 `-1`。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID02` | `int` | NOT NULL | `-1` | — | 裝備格 `2`（`nitemID02`）：主武器格。存放 `ItemBase.nType = 2`（突擊步槍、衝鋒槍、狙擊槍或機槍）物品的 `ItemBase.nID`，`-1` 代表未裝備。預設值 `-1`。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID03` | `int` | NOT NULL | `-1` | — | 裝備格 `3`（`nitemID03`）：手榴彈／投擲武器格。存放 `ItemBase.nType = 3`（手榴彈或閃光彈）物品的 `ItemBase.nID`，`-1` 代表空。預設值 `-1`。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID04` | `int` | NOT NULL | `-1` | — | 裝備格 `4`（`nitemID04`）：制服／角色外觀格。存放 `ItemBase.nType = 4` 物品的 `ItemBase.nID`（`1000`–`1015` 區段）。該制服的 `ItemBase.nKind` 對應角色 `nSexType`（`0`→`nKind` `0`、`1`→`nKind` `1`）。預設值 `-1`。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID05` | `int` | NOT NULL | `-1` | — | 保留裝備格 `5`（`nitemID05`）：編號 `< 7` 的裝備格要求物品 `ItemBase.nType = 5`，但設計中沒有該 `nType` 的物品定義——保持預設 `-1`（未使用）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID06` | `int` | NOT NULL | `-1` | — | 保留裝備格 `6`（`nitemID06`）：編號 `< 7` 的裝備格要求物品 `ItemBase.nType = 6`，但設計中沒有該 `nType` 的物品定義——保持預設 `-1`（未使用）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID07` | `int` | NOT NULL | `-1` | — | 物品背包格 `7`（`nitemID07`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID08` | `int` | NOT NULL | `-1` | — | 物品背包格 `8`（`nitemID08`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID09` | `int` | NOT NULL | `-1` | — | 物品背包格 `9`（`nitemID09`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID10` | `int` | NOT NULL | `-1` | — | 物品背包格 `10`（`nitemID10`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID11` | `int` | NOT NULL | `-1` | — | 物品背包格 `11`（`nitemID11`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID12` | `int` | NOT NULL | `-1` | — | 物品背包格 `12`（`nitemID12`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID13` | `int` | NOT NULL | `-1` | — | 物品背包格 `13`（`nitemID13`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID14` | `int` | NOT NULL | `-1` | — | 物品背包格 `14`（`nitemID14`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID15` | `int` | NOT NULL | `-1` | — | 物品背包格 `15`（`nitemID15`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID16` | `int` | NOT NULL | `-1` | — | 物品背包格 `16`（`nitemID16`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID17` | `int` | NOT NULL | `-1` | — | 物品背包格 `17`（`nitemID17`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID18` | `int` | NOT NULL | `-1` | — | 物品背包格 `18`（`nitemID18`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID19` | `int` | NOT NULL | `-1` | — | 物品背包格 `19`（`nitemID19`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID20` | `int` | NOT NULL | `-1` | — | 物品背包格 `20`（`nitemID20`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID21` | `int` | NOT NULL | `-1` | — | 物品背包格 `21`（`nitemID21`）：一般物品存放格。可存放任意 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。格位 `7`–`21` 是新取得物品使用的主要背包格區段。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID22` | `int` | NOT NULL | `-1` | — | 延伸物品格 `22`（`nitemID22`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID23` | `int` | NOT NULL | `-1` | — | 延伸物品格 `23`（`nitemID23`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID24` | `int` | NOT NULL | `-1` | — | 延伸物品格 `24`（`nitemID24`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID25` | `int` | NOT NULL | `-1` | — | 延伸物品格 `25`（`nitemID25`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID26` | `int` | NOT NULL | `-1` | — | 延伸物品格 `26`（`nitemID26`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID27` | `int` | NOT NULL | `-1` | — | 延伸物品格 `27`（`nitemID27`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID28` | `int` | NOT NULL | `-1` | — | 延伸物品格 `28`（`nitemID28`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID29` | `int` | NOT NULL | `-1` | — | 延伸物品格 `29`（`nitemID29`）：屬於整批物品存檔寫入的 `nitemID00`–`nitemID29` 範圍。可存放 `ItemBase.nID` 或以 `-1` 表示空格（預設 `-1`）。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID30` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `30`（`nitemID30`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID31` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `31`（`nitemID31`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID32` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `32`（`nitemID32`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID33` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `33`（`nitemID33`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID34` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `34`（`nitemID34`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID35` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `35`（`nitemID35`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID36` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `36`（`nitemID36`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID37` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `37`（`nitemID37`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID38` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `38`（`nitemID38`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID39` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `39`（`nitemID39`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID40` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `40`（`nitemID40`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID41` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `41`（`nitemID41`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID42` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `42`（`nitemID42`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID43` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `43`（`nitemID43`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID44` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `44`（`nitemID44`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID45` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `45`（`nitemID45`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
+| `nitemID46` | `int` | NOT NULL | `-1` | — | 延伸 schema 物品欄 `46`（`nitemID46`）：超出整批物品存檔寫入範圍（`nitemID00`–`nitemID29`）的額外實體欄位。Schema 預設 `-1`（空）；部分格位更新程序不會寫入此欄。 由 `NewCharInven` 封存而來的數值。 |
 
 ### CharSkillLog
 
-已清除角色的技能配置封存表。技能/快速鍵/被動欄位與 `CharSkill` 相同，加上 `nIdx`（主鍵）、`tDeleteLog`（封存時間）、`nCharID` 與 `chcharname`（此欄型別為較窄的 `varchar(24)`）。
+被封存清除角色的技能配置歷史表。欄位與 `CharSkill` 相同，另加 `nIdx`（PK）、`tDeleteLog`（封存時間）與 `nCharID`；注意此表的 `chcharname` 型別為 `varchar(24)`（ANSI）。
 
-- **欄位數:** 36 | **2014 備份中的列數:** 779
-- **Schema 宣告的主鍵:** `nIdx`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`DeleteCharWeekly`
+- **欄位數:** 36
+- **Schema 宣告的主鍵:** `nIdx` (`PK_CharSkillLog`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 封存主鍵（備份 779 筆）。由 `DeleteCharWeekly` 在從 `CharSkill` 刪除前封存的技能配置。 |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | 封存列主鍵（`nIdx`，`int IDENTITY(1,1)`）：封存技能配置紀錄的自動遞增代理主鍵。 |
 | `tDeleteLog` | `smalldatetime` | NOT NULL | `0` | — | 封存時間（`tDeleteLog`，`smalldatetime`，預設 `0`）。由 `DeleteCharWeekly` 以 `GETDATE()` 寫入。 |
 | `nCharID` | `int` | NOT NULL | `-1` | — | 從 `CharSkill.nCharID` 封存的角色數值 ID（`int`，schema 預設 `-1`）。 |
 | `chCharName` | `varchar(24)` | NOT NULL | — | — | 封存的角色名稱（`varchar(24)`——**比 `CharSkill.chCharName` 的 `nvarchar(50)` 窄**：超過 24 位元組的角色名封存時有被截斷的風險）。`NOT NULL`，無預設值。 |
-| `nHotKeyID0` | `int` | NOT NULL | `-1` | — | 快速鍵格 `0` 綁定的主動技能 ID（`nHotKeyID0`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand（`3` 為 Top of Soldier 被動技能群，通常不放主動快速鍵）。觀測值 `-1`、`0`、`1`、`2`。與 `nHotKeyLVL0` 配對。 |
-| `nHotKeyID1` | `int` | NOT NULL | `-1` | — | 快速鍵格 `1` 綁定的主動技能 ID（`nHotKeyID1`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand（`3` 為 Top of Soldier 被動技能群，通常不放主動快速鍵）。觀測值 `-1`、`0`、`1`、`2`。與 `nHotKeyLVL1` 配對。 |
-| `nHotKeyID2` | `int` | NOT NULL | `-1` | — | 快速鍵格 `2` 綁定的主動技能 ID（`nHotKeyID2`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand（`3` 為 Top of Soldier 被動技能群，通常不放主動快速鍵）。觀測值 `-1`、`0`、`1`、`2`。與 `nHotKeyLVL2` 配對。 |
-| `nHotKeyID3` | `int` | NOT NULL | `-1` | — | 快速鍵格 `3` 綁定的主動技能 ID（`nHotKeyID3`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand（`3` 為 Top of Soldier 被動技能群，通常不放主動快速鍵）。觀測值 `-1`、`0`、`1`、`2`。與 `nHotKeyLVL3` 配對。 |
-| `nPassiveID0` | `int` | NOT NULL | `-1` | — | 被動格 `0` 的被動技能 ID（`nPassiveID0`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）；備份中非空的值一律為 `3`（`Top of Soldier` 被動技能群——client 技能群組索引 `3`）。與 `nPassiveLVL0` 配對。 |
-| `nPassiveID1` | `int` | NOT NULL | `-1` | — | 被動格 `1` 的被動技能 ID（`nPassiveID1`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）；備份中非空的值一律為 `3`（`Top of Soldier` 被動技能群——client 技能群組索引 `3`）。與 `nPassiveLVL1` 配對。 |
-| `nPassiveID2` | `int` | NOT NULL | `-1` | — | 被動格 `2` 的被動技能 ID（`nPassiveID2`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）；備份中非空的值一律為 `3`（`Top of Soldier` 被動技能群——client 技能群組索引 `3`）。與 `nPassiveLVL2` 配對。 |
-| `nPassiveID3` | `int` | NOT NULL | `-1` | — | 被動格 `3` 的被動技能 ID（`nPassiveID3`，格號 `0`–`3`）：`-1` = 空格（預設 `-1`）；備份中非空的值一律為 `3`（`Top of Soldier` 被動技能群——client 技能群組索引 `3`）。與 `nPassiveLVL3` 配對。 |
-| `nSkillID00` | `int` | NOT NULL | `-1` | — | 技能格 `00` 已學會的技能 ID（`nSkillID00`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL00` 配對。 備份觀測值 `-1`、`0`、`1`、`2`、`3`。 |
-| `nSkillID01` | `int` | NOT NULL | `-1` | — | 技能格 `01` 已學會的技能 ID（`nSkillID01`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL01` 配對。 備份觀測值 `-1`、`0`、`1`、`2`、`3`。 |
-| `nSkillID02` | `int` | NOT NULL | `-1` | — | 技能格 `02` 已學會的技能 ID（`nSkillID02`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL02` 配對。 備份觀測值 `-1`、`0`、`1`、`2`、`3`。 |
-| `nSkillID03` | `int` | NOT NULL | `-1` | — | 技能格 `03` 已學會的技能 ID（`nSkillID03`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL03` 配對。 備份中此格全部為 `-1`。 |
-| `nSkillID04` | `int` | NOT NULL | `-1` | — | 技能格 `04` 已學會的技能 ID（`nSkillID04`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL04` 配對。 備份中此格全部為 `-1`。 |
-| `nSkillID05` | `int` | NOT NULL | `-1` | — | 技能格 `05` 已學會的技能 ID（`nSkillID05`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL05` 配對。 備份中此格全部為 `-1`。 |
-| `nSkillID06` | `int` | NOT NULL | `-1` | — | 技能格 `06` 已學會的技能 ID（`nSkillID06`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL06` 配對。 備份中此格全部為 `-1`。 |
-| `nSkillID07` | `int` | NOT NULL | `-1` | — | 技能格 `07` 已學會的技能 ID（`nSkillID07`，格號範圍 `00`–`07`）：`-1` = 空格（預設 `-1`）、`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。對技能 `3`，LobbySvr 產生 `0x4401` 技能清單時會把已學的子技能展開成多筆 `nSkillID = 3`，並以 `nSkillLVL` 表示第 `1`..`N` 個子技能。與 `nSkillLVL07` 配對。 備份中此格全部為 `-1`。 |
-| `nSkillLVL00` | `int` | NOT NULL | `-1` | — | 技能格 `00` 的技能等級（`nSkillLVL00`，與 `nSkillID00` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 非空格時觀測值 `1`–`5`。 |
-| `nSkillLVL01` | `int` | NOT NULL | `-1` | — | 技能格 `01` 的技能等級（`nSkillLVL01`，與 `nSkillID01` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 非空格時觀測值 `1`–`5`。 |
-| `nSkillLVL02` | `int` | NOT NULL | `-1` | — | 技能格 `02` 的技能等級（`nSkillLVL02`，與 `nSkillID02` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 非空格時觀測值 `1`–`5`。 |
-| `nSkillLVL03` | `int` | NOT NULL | `-1` | — | 技能格 `03` 的技能等級（`nSkillLVL03`，與 `nSkillID03` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 備份中此格全為 `-1`。 |
-| `nSkillLVL04` | `int` | NOT NULL | `-1` | — | 技能格 `04` 的技能等級（`nSkillLVL04`，與 `nSkillID04` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 備份中此格全為 `-1`。 |
-| `nSkillLVL05` | `int` | NOT NULL | `-1` | — | 技能格 `05` 的技能等級（`nSkillLVL05`，與 `nSkillID05` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 備份中此格全為 `-1`。 |
-| `nSkillLVL06` | `int` | NOT NULL | `-1` | — | 技能格 `06` 的技能等級（`nSkillLVL06`，與 `nSkillID06` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 備份中此格全為 `-1`。 |
-| `nSkillLVL07` | `int` | NOT NULL | `-1` | — | 技能格 `07` 的技能等級（`nSkillLVL07`，與 `nSkillID07` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 等級/子技能編號（每種技能共 5 級；對 Top of Soldier（`nSkillID = 3`）而言 `1`–`5` 分別選擇子技能 `1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 備份中此格全為 `-1`。 |
-| `nHotKeyLVL0` | `int` | NOT NULL | `-1` | — | 快速鍵格 `0` 綁定的技能等級（`nHotKeyLVL0`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nHotKeyID0` 技能的等級（`1`–`5` 級）。 |
-| `nHotKeyLVL1` | `int` | NOT NULL | `-1` | — | 快速鍵格 `1` 綁定的技能等級（`nHotKeyLVL1`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nHotKeyID1` 技能的等級（`1`–`5` 級）。 |
-| `nHotKeyLVL2` | `int` | NOT NULL | `-1` | — | 快速鍵格 `2` 綁定的技能等級（`nHotKeyLVL2`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nHotKeyID2` 技能的等級（`1`–`5` 級）。 |
-| `nHotKeyLVL3` | `int` | NOT NULL | `-1` | — | 快速鍵格 `3` 綁定的技能等級（`nHotKeyLVL3`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nHotKeyID3` 技能的等級（`1`–`5` 級）。 |
-| `nPassiveLVL0` | `int` | NOT NULL | `-1` | — | 被動格 `0` 的被動技能等級（`nPassiveLVL0`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nPassiveID0` 非空時已學等級（對應 Top of Soldier 子技能等級 `1`–`5`）。 |
-| `nPassiveLVL1` | `int` | NOT NULL | `-1` | — | 被動格 `1` 的被動技能等級（`nPassiveLVL1`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nPassiveID1` 非空時已學等級（對應 Top of Soldier 子技能等級 `1`–`5`）。 |
-| `nPassiveLVL2` | `int` | NOT NULL | `-1` | — | 被動格 `2` 的被動技能等級（`nPassiveLVL2`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nPassiveID2` 非空時已學等級（對應 Top of Soldier 子技能等級 `1`–`5`）。 |
-| `nPassiveLVL3` | `int` | NOT NULL | `-1` | — | 被動格 `3` 的被動技能等級（`nPassiveLVL3`）：`-1` = 空格（預設 `-1`）；`1`–`5` = `nPassiveID3` 非空時已學等級（對應 Top of Soldier 子技能等級 `1`–`5`）。 |
+| `nHotKeyID0` | `int` | NOT NULL | `-1` | — | 快速鍵格 `0` 綁定的主動技能 ID（`nHotKeyID0`，快速鍵格 `0`–`3`）：`-1` = 空快速鍵（預設 `-1`）；主動技能 ID 為 `0`（God Eye）、`1`（God Speed）或 `2`（God Hand）。與 `nHotKeyLVL0` 配對。 |
+| `nHotKeyID1` | `int` | NOT NULL | `-1` | — | 快速鍵格 `1` 綁定的主動技能 ID（`nHotKeyID1`，快速鍵格 `0`–`3`）：`-1` = 空快速鍵（預設 `-1`）；主動技能 ID 為 `0`（God Eye）、`1`（God Speed）或 `2`（God Hand）。與 `nHotKeyLVL1` 配對。 |
+| `nHotKeyID2` | `int` | NOT NULL | `-1` | — | 快速鍵格 `2` 綁定的主動技能 ID（`nHotKeyID2`，快速鍵格 `0`–`3`）：`-1` = 空快速鍵（預設 `-1`）；主動技能 ID 為 `0`（God Eye）、`1`（God Speed）或 `2`（God Hand）。與 `nHotKeyLVL2` 配對。 |
+| `nHotKeyID3` | `int` | NOT NULL | `-1` | — | 快速鍵格 `3` 綁定的主動技能 ID（`nHotKeyID3`，快速鍵格 `0`–`3`）：`-1` = 空快速鍵（預設 `-1`）；主動技能 ID 為 `0`（God Eye）、`1`（God Speed）或 `2`（God Hand）。與 `nHotKeyLVL3` 配對。 |
+| `nPassiveID0` | `int` | NOT NULL | `-1` | — | 被動格 `0` 的被動技能 ID（`nPassiveID0`，被動格 `0`–`3`）：`-1` = 空被動格（預設 `-1`）；`3` = Top of Soldier 被動技能群。與 `nPassiveLVL0` 配對。 |
+| `nPassiveID1` | `int` | NOT NULL | `-1` | — | 被動格 `1` 的被動技能 ID（`nPassiveID1`，被動格 `0`–`3`）：`-1` = 空被動格（預設 `-1`）；`3` = Top of Soldier 被動技能群。與 `nPassiveLVL1` 配對。 |
+| `nPassiveID2` | `int` | NOT NULL | `-1` | — | 被動格 `2` 的被動技能 ID（`nPassiveID2`，被動格 `0`–`3`）：`-1` = 空被動格（預設 `-1`）；`3` = Top of Soldier 被動技能群。與 `nPassiveLVL2` 配對。 |
+| `nPassiveID3` | `int` | NOT NULL | `-1` | — | 被動格 `3` 的被動技能 ID（`nPassiveID3`，被動格 `0`–`3`）：`-1` = 空被動格（預設 `-1`）；`3` = Top of Soldier 被動技能群。與 `nPassiveLVL3` 配對。 |
+| `nSkillID00` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `00` 的技能 ID（`nSkillID00`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL00` 配對。 |
+| `nSkillID01` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `01` 的技能 ID（`nSkillID01`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL01` 配對。 |
+| `nSkillID02` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `02` 的技能 ID（`nSkillID02`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL02` 配對。 |
+| `nSkillID03` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `03` 的技能 ID（`nSkillID03`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL03` 配對。 |
+| `nSkillID04` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `04` 的技能 ID（`nSkillID04`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL04` 配對。 |
+| `nSkillID05` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `05` 的技能 ID（`nSkillID05`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL05` 配對。 |
+| `nSkillID06` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `06` 的技能 ID（`nSkillID06`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL06` 配對。 |
+| `nSkillID07` | `int` | NOT NULL | `-1` | — | 已學技能紀錄格 `07` 的技能 ID（`nSkillID07`，格號 `00`–`07`）：`-1` = 空格（預設 `-1`）；`0` = God Eye、`1` = God Speed、`2` = God Hand、`3` = Top of Soldier（被動子技能群）。當學會多個 Top of Soldier 子技能時，會以多筆 `nSkillID` 為 `3` 的項目搭配不同 `nSkillLVL` 表示。與 `nSkillLVL07` 配對。 |
+| `nSkillLVL00` | `int` | NOT NULL | `-1` | — | 技能格 `00` 的技能等級（與 `nSkillID00` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nSkillLVL01` | `int` | NOT NULL | `-1` | — | 技能格 `01` 的技能等級（與 `nSkillID01` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nSkillLVL02` | `int` | NOT NULL | `-1` | — | 技能格 `02` 的技能等級（與 `nSkillID02` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nSkillLVL03` | `int` | NOT NULL | `-1` | — | 技能格 `03` 的技能等級（與 `nSkillID03` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nSkillLVL04` | `int` | NOT NULL | `-1` | — | 技能格 `04` 的技能等級（與 `nSkillID04` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nSkillLVL05` | `int` | NOT NULL | `-1` | — | 技能格 `05` 的技能等級（與 `nSkillID05` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nSkillLVL06` | `int` | NOT NULL | `-1` | — | 技能格 `06` 的技能等級（與 `nSkillID06` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nSkillLVL07` | `int` | NOT NULL | `-1` | — | 技能格 `07` 的技能等級（與 `nSkillID07` 配對）：`-1` = 空格（預設 `-1`）；`1`–`5` = 該技能的等級（對技能 `3`／Top of Soldier 而言：`1` Top of Reload、`2` Top of Throw、`3` Top of Medic、`4` Top of Knife、`5` Top of Soldier）。 |
+| `nHotKeyLVL0` | `int` | NOT NULL | `-1` | — | 快速鍵格 `0` 綁定的技能等級（`nHotKeyLVL0`）：`-1` = 空快速鍵（預設 `-1`）；`1`–`5` = `nHotKeyID0` 技能的等級。 |
+| `nHotKeyLVL1` | `int` | NOT NULL | `-1` | — | 快速鍵格 `1` 綁定的技能等級（`nHotKeyLVL1`）：`-1` = 空快速鍵（預設 `-1`）；`1`–`5` = `nHotKeyID1` 技能的等級。 |
+| `nHotKeyLVL2` | `int` | NOT NULL | `-1` | — | 快速鍵格 `2` 綁定的技能等級（`nHotKeyLVL2`）：`-1` = 空快速鍵（預設 `-1`）；`1`–`5` = `nHotKeyID2` 技能的等級。 |
+| `nHotKeyLVL3` | `int` | NOT NULL | `-1` | — | 快速鍵格 `3` 綁定的技能等級（`nHotKeyLVL3`）：`-1` = 空快速鍵（預設 `-1`）；`1`–`5` = `nHotKeyID3` 技能的等級。 |
+| `nPassiveLVL0` | `int` | NOT NULL | `-1` | — | 被動格 `0` 的被動技能等級（`nPassiveLVL0`）：`-1` = 空被動格（預設 `-1`）；`1`–`5` = `nPassiveID0` 被動子技能的等級。 |
+| `nPassiveLVL1` | `int` | NOT NULL | `-1` | — | 被動格 `1` 的被動技能等級（`nPassiveLVL1`）：`-1` = 空被動格（預設 `-1`）；`1`–`5` = `nPassiveID1` 被動子技能的等級。 |
+| `nPassiveLVL2` | `int` | NOT NULL | `-1` | — | 被動格 `2` 的被動技能等級（`nPassiveLVL2`）：`-1` = 空被動格（預設 `-1`）；`1`–`5` = `nPassiveID2` 被動子技能的等級。 |
+| `nPassiveLVL3` | `int` | NOT NULL | `-1` | — | 被動格 `3` 的被動技能等級（`nPassiveLVL3`）：`-1` = 空被動格（預設 `-1`）；`1`–`5` = `nPassiveID3` 被動子技能的等級。 |
 
 ### CharMedalLog
 
-從 `CharMedal` 清除的勳章封存表（與另外三張 `*Log` 表相同的封存角色筆數）。由 `DeleteCharWeekly` 以 `insert into charmedallog(...)` 寫入（`tDeleteLog = getdate()`）後再從 `charmedal` 刪除原列。
+從 `CharMedal` 清除的勳章紀錄封存表。由 `DeleteCharWeekly` 以 `insert into charmedallog(...)`（帶入 `tDeleteLog = getdate()`）寫入後，再執行 `delete from charmedal`。
 
-- **欄位數:** 15 | **2014 備份中的列數:** 779
-- **Schema 宣告的主鍵:** `nIdx`
-- **存取路徑（靜態 SQL / `EXEC` 字串觀測）：** 會讀寫此表的預存程序：`DeleteCharWeekly`
+- **欄位數:** 15
+- **Schema 宣告的主鍵:** `nIdx` (`PK_CharMedalLog`, CLUSTERED)
 
 | 欄位 | 型別 | Null | 預設值 | Key | 可能值與說明 |
 | --- | --- | --- | --- | --- | --- |
-| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | `int IDENTITY(1,1)` 封存主鍵。由 `DeleteCharWeekly` 寫入（`insert into charmedallog ...`）。2014 備份中有 779 筆——與 `CharMainLog`、`CharInvenLog`、`CharSkillLog` 相同的 779 名已封存角色。 |
-| `tDeleteLog` | `smalldatetime` | NOT NULL | `0` | — | 封存時間（`tDeleteLog`，`smalldatetime`，預設 `0`）。`DeleteCharWeekly` 對 `charmedallog` 的 INSERT 明確以 `getdate()` 寫入此欄（全部 779 筆封存列均為封存時間）。 |
+| `nIdx` | `int IDENTITY(1,1)` | NOT NULL | — | PK | 封存列主鍵（`nIdx`，`int IDENTITY(1,1)`）：封存勳章紀錄的自動遞增代理主鍵。 |
+| `tDeleteLog` | `smalldatetime` | NOT NULL | `0` | — | 封存時間（`tDeleteLog`，`smalldatetime`，預設 `0`）：由 `DeleteCharWeekly` 將勳章紀錄複製到 `CharMedalLog` 時設為 `GETDATE()`。 |
 | `nCharID` | `int` | NOT NULL | `-1` | — | 從 `CharMedal.nCharID` 封存的角色數值 ID（`int`，schema 預設 `-1`）。封存 INSERT 有包含 `ncharid` 欄位。 |
 | `chCharName` | `nvarchar(50)` | NOT NULL | — | — | 封存的角色名稱（`chCharName`，`nvarchar(50)`，`NOT NULL`）。從 `CharMedal.chCharName` 複製。 |
 | `nCount` | `int` | NOT NULL | `10` | — | 封存的勳章格位數（`nCount`，此表預設 `10`——與 `CharMedal.nCount` 的 `10` 一致）。 |
-| `nMedalID00` | `int` | NOT NULL | `-1` | — | 勳章格 `0`（`nMedalID00`） 由 `CharMedal` 封存。——第 `0` 格的勳章 ID（`medalbase.nMedalID` 編號體系）。Schema 預設 `-1`，但角色建立的 inline INSERT 明確寫入 `nMedalID00 = 0`（`values(...,10,0)`），所以 `CharMedal` 全部 6,365 筆在此欄都是 `0`。`-1` 通常代表空格，`0` 是資料中的初始/預設勳章值。 |
-| `nMedalID01` | `int` | NOT NULL | `-1` | — | 勳章格 `1`（`nMedalID01`）——第 `1` 個勳章格（格號 `1`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID02` | `int` | NOT NULL | `-1` | — | 勳章格 `2`（`nMedalID02`）——第 `2` 個勳章格（格號 `2`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID03` | `int` | NOT NULL | `-1` | — | 勳章格 `3`（`nMedalID03`）——第 `3` 個勳章格（格號 `3`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID04` | `int` | NOT NULL | `-1` | — | 勳章格 `4`（`nMedalID04`）——第 `4` 個勳章格（格號 `4`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID05` | `int` | NOT NULL | `-1` | — | 勳章格 `5`（`nMedalID05`）——第 `5` 個勳章格（格號 `5`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID06` | `int` | NOT NULL | `-1` | — | 勳章格 `6`（`nMedalID06`）——第 `6` 個勳章格（格號 `6`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID07` | `int` | NOT NULL | `-1` | — | 勳章格 `7`（`nMedalID07`）——第 `7` 個勳章格（格號 `7`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID08` | `int` | NOT NULL | `-1` | — | 勳章格 `8`（`nMedalID08`）——第 `8` 個勳章格（格號 `8`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
-| `nMedalID09` | `int` | NOT NULL | `-1` | — | 勳章格 `9`（`nMedalID09`）——第 `9` 個勳章格（格號 `9`，介於 `0`–`9`）的勳章 ID。`-1` = 空勳章格（預設 `-1`；備份全部 6,365 筆皆為 `-1`）。`AddMedalFirstDay` 會檢查這 10 格是否已有相同勳章 ID。 由 `CharMedal` 封存。 |
+| `nMedalID00` | `int` | NOT NULL | `-1` | — | 勳章格 `0`（`nMedalID00`）：第 `0` 個勳章位置的勳章 ID（`medalbase.nMedalID` 編號）。Schema 預設為 `-1`（空），但建立角色的 SQL 會明確把第 `0` 格初始化為 `0`（初始／預設勳章值）。 由 `CharMedal` 封存。 |
+| `nMedalID01` | `int` | NOT NULL | `-1` | — | 勳章格 `1`（`nMedalID01`）：第 `1` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID02` | `int` | NOT NULL | `-1` | — | 勳章格 `2`（`nMedalID02`）：第 `2` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID03` | `int` | NOT NULL | `-1` | — | 勳章格 `3`（`nMedalID03`）：第 `3` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID04` | `int` | NOT NULL | `-1` | — | 勳章格 `4`（`nMedalID04`）：第 `4` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID05` | `int` | NOT NULL | `-1` | — | 勳章格 `5`（`nMedalID05`）：第 `5` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID06` | `int` | NOT NULL | `-1` | — | 勳章格 `6`（`nMedalID06`）：第 `6` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID07` | `int` | NOT NULL | `-1` | — | 勳章格 `7`（`nMedalID07`）：第 `7` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID08` | `int` | NOT NULL | `-1` | — | 勳章格 `8`（`nMedalID08`）：第 `8` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
+| `nMedalID09` | `int` | NOT NULL | `-1` | — | 勳章格 `9`（`nMedalID09`）：第 `9` 個勳章位置（共 `0`–`9` 格）的勳章 ID。`-1`（schema 預設值）代表空勳章格；非負整數為勳章定義 ID。 由 `CharMedal` 封存。 |
 
-相關的現用角色資料表：[heatsvr — 角色與技能](/zh/database/heatsvr-characters)。相關預存程序本體說明：[預存程序](/zh/database/stored-procedures)。
+相關的現用角色資料表：[heatsvr — 角色與技能](/zh/database/heatsvr-characters)。相關預存程序 SQL 說明：[預存程序](/zh/database/stored-procedures)。

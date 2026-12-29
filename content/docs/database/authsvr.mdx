@@ -1,90 +1,74 @@
 ---
 title: "authsvr Tables"
-description: "`authsvr` account database: every table and column with types, defaults and possible values."
+description: "`authsvr` database: accounts, session tables, legacy auth tables and em_tran reference."
 ---
 
 <Callout type="warn" title="Version note">
 
-This section is based on the 1.6 server side leaked in 2004 (1.6-based analysis). Column definitions and row data come from restoring the SQL Server 2014 backups in `db/*_2014.bak` of a 1.6 deployment and scripting them out, cross-checked against the 1.6 server binaries via REA. 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
+This section documents the SQL Server databases of a **1.6-based analysis** (from the 2004 server-side version). Table and stored procedure definitions come from restoring `db/authsvr_2014.bak`, `db/heatsvr_2014.bak`, `db/heatsvrlog_2014.bak` and `db/upgradesvr_2014.bak` (SQL Server 2014 backups, internal version `782`) and exporting their metadata and DDL. Possible column values come from stored procedure SQL bodies, schema defaults, extended properties and domain code values. **Live row contents and row counts from the database are intentionally excluded.** Version 1.9 never had a publicly leaked server side, so 1.9 database details are not covered here.
 
 </Callout>
 
-`authsvr` holds account credentials, open login sessions and closed-session audit records, plus a staging table and legacy Korean auth/billing tables. Authentication is done by **`AuthSvr.exe`** directly against `authsvr`, while `LobbySvr.exe` and `LMSvr.exe` also call session procs (`NewSetLogChar`, `NewSetAuthLogOutChar`, `ResetAuthLog`, `GetIsDuplUser`, etc.) that target session tables.
+`authsvr` stores account credentials, login session records and legacy Korean authentication/billing structures:
 
-Two session tables are easy to confuse — `AuthLog` also exists in `heatsvr` with a different layout. Keep them straight:
-- **`authsvr.AuthLog`** (10 columns): append-only session log with `idx` identity, `chCharName`, `nLobbySvrID`, `nUniqID`. Open session = `tDisconnect = 0`. Populated by `AuthSvr.exe` session cleanup, `NewSetLogChar` and inline session inserts.
-- **`authsvr.AuthLogOut`** (10 columns): closed/archive session log fed by `NewSetAuthLogOutChar`, `ResetAuthLog` and `ResetLobbySvr`.
-- **`heatsvr.AuthLog`** (7 columns, `chAccount` PK): one-row-per-account online flag table (`nstat` `1` online / `0` offline) maintained by `heatsvr.HEATGAME_LOGIN_CHN`/`LOGOUT_CHN`. Documented on the [heatsvr — Shop, Lobby & Misc](/en/database/heatsvr-items-lobby) page.
+- **Accounts (`AccountMain`):** primary account table keyed by `chAccountName` (`nvarchar(12)`). Holds `chPassword` (plain-text `varchar(12)`), `nNowstat` (`0` normal, `1` banned — checked by `HeatGame_GET_AUTH_CHN`) and `nPayType` (billing category code). `T3_Test` copies new accounts into it from `Temp` (leaving existing account names untouched).
+- **Session table (`AuthLog` in `authsvr`):** session audit rows with `idx` identity (**no PK**), `nUniqID`, `chCharName`, `nLobbySvrID`, `chConnectIP` and `tConnect`/`tDisconnect` timestamps. An open session has **`tDisconnect = 0`** (`1900-01-01 00:00:00`); closing a session sets `tDisconnect = GETDATE()`. Managed by `NewSetLogChar`, `NewSetAuthLogOutChar`, `NewLogOutUser`, `LogOutAccount`, `SetAccountChar`, `ResetnUniqID`, `ResetAuthLog` and `ResetLobbySvr`.
+- **Closed-session archive (`AuthLogOut`):** composite PK `(idx, nUniqID, chAccount, tDisconnect, nLobbySvrID)`. Receives closed-session rows from `NewSetAuthLogOutChar` and copied unarchived `nUniqID` rows from `ResetAuthLog` / `ResetLobbySvr`.
 
-## Login Flow & `AccountMain` Status Values
-
-`AuthSvr.exe` contains both inline `SELECT chaccountname, chpassword, nnowstat, npaytype FROM accountmain` and `EXEC` calls to `HeatGame_GET_AUTH` (non-CHN mode) or `HeatGame_GET_AUTH_CHN` (CHN mode, selected by `nAuthType` / mode flags). The CHN proc is the one that enforces ban status and returns distinct result codes:
-
-| Column / condition | Value | Meaning | `HeatGame_GET_AUTH_CHN` `SELECT @ReturnValue` result |
-| --- | --- | --- | --- |
-| Account lookup | Not found (`chPassword IS NULL`) | Account ID does not exist in `AccountMain` | `0` |
-| `chPassword` vs supplied password | Password matches AND `nNowstat` ≠ `1` | Normal active account authenticated | `1` |
-| `chPassword` vs supplied password | Password mismatch (account exists) | Wrong password | `2` |
-| `AccountMain.nNowstat` | `1` (password matches) | Account banned / suspended | `100` |
-| `AccountMain.nNowstat` | `0` | Normal active account (`10,445` of `10,447` accounts in 2014 backup) | — (see password check above) |
-
-Note: the non-CHN `HeatGame_GET_AUTH` only compares the password (`1` match / `0` mismatch) and does **not** read `nNowstat`. Duplicate logins are blocked separately via `EXEC GetIsDuplUser N'%s'`, which counts `authsvr.AuthLog` rows where `tdisconnect = 0` (`0` = not already online, `> 0` = already has an open session).
+**Important name-collision warning:** `heatsvr` **also** contains a table named `AuthLog` with a **completely different 7-column layout** (`chAccount` PK, `nstat` online flag, `nPayType`, `nhy`, `tConnect`, `tDisconnect`, `chConnectIP` — see [heatsvr — Shop, Lobby & Misc](/en/database/heatsvr-items-lobby)). Unqualified `AuthLog` in a SQL statement always refers to the `AuthLog` in that statement's current database. Similarly, `HEATGAME_LOGIN_CHN` and `HEATGAME_LOGOUT_CHN` exist in **both** `authsvr` and `heatsvr` with different bodies — see [Stored Procedures](/en/database/stored-procedures).
 
 ## Core Account & Session Tables
 
 ### AccountMain
 
-Account master table. One row per game account: login name (`chAccountName`, PK), plaintext password, account/ban status (`nNowstat`) and payment type (`nPayType`). Queried by `AuthSvr.exe` on every login and editable in `ServiceManager.exe` (`update accountmain set chpassword=..., nnowstat=..., npaytype=...`).
+Account master table. Each game account has one row: login name (`chAccountName`, PK), plain-text password, account status (`nNowstat`) and payment type (`nPayType`). Queried by login verification SQL and updated by `UPDATE AccountMain` statements.
 
-- Account names are Unicode `nvarchar(12)` (max 12 characters) while passwords are ANSI `varchar(12)`. `nNowstat` has **no** column default constraint and is nullable in schema.
+- `chAccountName` is Unicode `nvarchar(12)` (up to 12 characters) while `chPassword` is ANSI `varchar(12)`. `nNowstat` is nullable with **no** column default.
 
-- **Columns:** 6 | **Rows in 2014 backup:** 10,447
-- **Declared primary key:** `chAccountName`
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `AuthSvr.exe`, `ServiceManager.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `HeatGame_GET_AUTH`, `HeatGame_GET_AUTH_CHN`, `T3_Test`; binaries containing `EXEC` strings for one or more of those procs: `AuthSvr.exe` (check DSN routing per proc — some procs live in another DB)
+- **Columns:** 6
+- **Declared primary key:** `chAccountName` (`PK_AccountMain`, CLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
 | `chAccountName` | `nvarchar(12)` | NOT NULL | — | PK | Account ID (login name). Primary key; `nvarchar(12)` (max 12 Unicode chars). Queried via `WHERE chaccountname = N'%s'`. |
 | `chPassword` | `varchar(12)` | NULL | — | — | Plaintext password (`varchar(12)`). Compared directly by `HeatGame_GET_AUTH` and `HeatGame_GET_AUTH_CHN` — stored and sent unencrypted (values omitted here for security). |
-| `nNowstat` | `int` | NULL | — | — | Account status:<br />`0` = active/normal (`10,445` rows in backup)<br />`1` = banned/blocked (`2` rows in backup; `HeatGame_GET_AUTH_CHN` returns auth code `100` when `nNowstat = 1`)<br />Other ints: schema allows any `int` (`NULL` possible, no default), but only `0` and `1` occur. |
-| `nPayType` | `int` | NULL | — | — | Payment / billing type (`int`, nullable). `0` on all 10,447 accounts in backup. Editable via `ServiceManager.exe`; read by `AuthSvr.exe` login query. |
-| `tCreateTime` | `smalldatetime` | NULL | — | — | Account creation timestamp (`smalldatetime`). Non-NULL on all rows (observed `2004-09-22` to `2006-04-11` in backup). Nullable in schema (no default). |
-| `nemail` | `nvarchar(50)` | NULL | — | — | Account email address (`nvarchar(50)`). Optional (`NULL` in 1 row of backup). Not selected by 1.6 login or `ServiceManager` SQL strings. |
+| `nNowstat` | `int` | NULL | — | — | Account status (`nNowstat`):<br />`0` = active / normal account (permitted to authenticate)<br />`1` = banned / blocked account (`HeatGame_GET_AUTH_CHN` returns code `100` for this status)<br />Nullable `int` without a column default. |
+| `nPayType` | `int` | NULL | — | — | Payment / billing type code (`nPayType`): integer billing-plan category for the account (`0` is the standard non-premium value); optional (`NULL` allowed, no default). |
+| `tCreateTime` | `smalldatetime` | NULL | — | — | Account creation timestamp (`tCreateTime`, `smalldatetime`): date and time when the account record was created. Non-null in normal account creation. |
+| `nemail` | `nvarchar(50)` | NULL | — | — | Account email address string (`nemail`, `nvarchar(50)`): optional contact email field; nullable without a default and not used by login authentication queries. |
 
 ### AuthLog
 
-Active login session / session audit table (`authsvr` database). One row per login session (`idx` identity sequence, **no primary key constraint** — only nonclustered index `IX_AuthLog`). Open sessions are identified by `tDisconnect = 0` (`1900-01-01`). Written by `AuthSvr.exe` inline update (closing stale sessions), session insert/update strings matching this schema, and procs such as `NewSetLogChar`, `SetAccountChar`, `NewLogOutUser`.
+Login session / session-audit table in the `authsvr` database. Each login session gets a row (`idx` identity sequence, **no primary key constraint** — only nonclustered index `IX_AuthLog`). Open sessions are identified by `tDisconnect = 0` (`1900-01-01`). Written/maintained by session procedures such as `NewSetLogChar`, `SetAccountChar`, `NewLogOutUser`.
 
-- Name collision warning: `heatsvr` also has a table named `AuthLog` with a **different schema** (`chAccount` PK, `nstat`, no `idx`/`chCharName`/`nLobbySvrID`). The session SQL column lists with `chcharname` and `nlobbysvrid` match **`authsvr.AuthLog`**, not `heatsvr.AuthLog`. Inline SQL uses unqualified `authlog`, so it hits whichever database the executing ODBC connection defaults to.
+- Name collision: `heatsvr` also has a table named `AuthLog` with a **different schema** (`chAccount` PK, `nstat`, no `idx`/`chCharName`/`nLobbySvrID`). Columns `chcharname` and `nlobbysvrid` belong to **`authsvr.AuthLog`**. Unqualified SQL referring to `AuthLog` resolves to the table in the connection's current database context.
 
-- **Columns:** 10 | **Rows in 2014 backup:** 0
+- **Columns:** 10
 - **Declared primary key:** None declared
-- **Non-PK indexes (non-unique):** `IX_AuthLog` (`idx`, `chAccount`, `tDisconnect`, `chCharName`)
-- **Access paths (static SQL / `EXEC` strings):** inline SQL strings in `AuthSvr.exe`, `LMSvr.exe`, `LobbySvr.exe`, `ServiceManager.exe` (unqualified table names resolve via each connection's DSN default DB); procs touching this table: `GetIsDuplUser`, `GetLastIdx`, `GetLastTimeChar`, `HEATGAME_LOGIN_CHN`, `HEATGAME_LOGOUT_CHN`, `LogOutAccount`, `NewLogOutUser`, `NewSetLogChar`, `ResetAuthLog`, `ResetLobbySvr`, `ResetnUniqID`, `SetAccountChar`; binaries containing `EXEC` strings for one or more of those procs: `AuthSvr.exe`, `LMSvr.exe`, `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+- **Non-PK indexes:** `IX_AuthLog` (`idx`, `chAccount`, `tDisconnect`, `chCharName`, NONCLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
 | `idx` | `int IDENTITY(1,1)` | NOT NULL | — | — | `int IDENTITY(1,1)` row sequence (not PK alone; nonclustered index `IX_AuthLog(idx, chAccount, tDisconnect, chCharName)`). Sorted by `ORDER BY idx DESC` to find latest session (`GetLastIdx`). |
 | `nUniqID` | `int` | NOT NULL | — | — | Session unique ID (`nUniqID`). Default `-1`; written by `NewSetLogChar` (`@nUniqID`). `ResetnUniqID` renumbers it to match `idx`; `ResetAuthLog`/`ResetLobbySvr` use it to deduplicate archiving into `AuthLogOut`. |
 | `chAccount` | `nvarchar(50)` | NOT NULL | `'noname'` | — | Account name (`nvarchar(50)`, default `'noname'`). Open sessions matched by `chaccount = ... AND tdisconnect = 0` (`GetIsDuplUser` returns count: `0` = not logged in elsewhere, `> 0` = already online). |
-| `chCharName` | `nvarchar(50)` | NULL | — | — | Character name bound to session (`nvarchar(50)`). Empty `N''` on initial LobbySvr inline insert; filled later via `SetAccountChar` / inline update when player selects character. |
+| `chCharName` | `nvarchar(50)` | NULL | — | — | Character name associated with this session (`chCharName`, `nvarchar(50)`): populated with the selected character's name once the player chooses a character; may initially be empty (`N''`). |
 | `chConnectIP` | `varchar(32)` | NULL | — | — | Client IP address string (`varchar(32)`), e.g. IPv4 address. Set by login procs / inline inserts. |
-| `tConnect` | `datetime` | NOT NULL | `0` | — | Login timestamp (`datetime`, default `0` = `1900-01-01`). Set to `GETDATE()` on login (`NewSetLogChar`, LobbySvr inline insert). `datetime(0)` = epoch placeholder if unset. |
-| `tDisconnect` | `datetime` | NOT NULL | `0` | — | Disconnect timestamp (`datetime`, default `0` = `1900-01-01`). **`0` (`1900-01-01 00:00:00`) = still online / open session**; set to `GETDATE()` on logout or by `ResetAuthLog` housekeeping. Indexed in `IX_AuthLog`. |
-| `nPayType` | `int` | NULL | — | — | Payment type at login (`npaytype`). Nullable; `NewSetLogChar` and LobbySvr inline insert write `'0'`/`'0'` (default none). |
+| `tConnect` | `datetime` | NOT NULL | `0` | — | Login timestamp (`tConnect`, `datetime`): set to `GETDATE()` when a session is opened. Schema default `0` corresponds to SQL Server epoch date `1900-01-01 00:00:00` (unset placeholder). |
+| `tDisconnect` | `datetime` | NOT NULL | `0` | — | Disconnect timestamp (`tDisconnect`, `datetime`): **`0` (`1900-01-01 00:00:00`) means the session is still open / online**; set to `GETDATE()` on logout (`NewLogOutUser`, `LogOutAccount`, etc.). Queries filter `tdisconnect = 0` to find active sessions. |
+| `nPayType` | `int` | NULL | — | — | Payment type recorded for this session (`nPayType`): integer billing-type code (`0` or string `'0'` written by session procs); nullable. |
 | `nPayid` | `int` | NULL | — | — | Payment transaction ID (`nPayid`). Nullable legacy billing column; not written by `NewSetLogChar` (remains `NULL`). |
-| `nLobbySvrID` | `int` | NOT NULL | `-1` | — | Assigned Lobby server ID. Default `-1` (unassigned at initial login row creation); updated to numeric lobby ID (`'0'`, etc.) once player enters a lobby. |
+| `nLobbySvrID` | `int` | NOT NULL | `-1` | — | Numeric lobby group ID associated with the session (`nLobbySvrID`, `int`, default `-1`): `-1` is the schema default (unassigned); `NewSetLogChar`, `SetAccountChar` and session update procedures assign integer lobby IDs. |
 
 ### AuthLogOut
 
-Closed / archived login-session audit table. Receives closed session records from `NewSetAuthLogOutChar` (insert on character logout), `ResetAuthLog` (startup housekeeping copy) and `ResetLobbySvr` (per-lobby startup cleanup) — procs called by `LobbySvr.exe` and/or `LMSvr.exe` via `EXEC`. **Not** touched by direct inline SQL strings in binaries (only via procs).
+Closed / archived login-session audit table. Populated by `NewSetAuthLogOutChar` (inserts closed-session row with `tdisconnect = getdate()`), `ResetAuthLog` (copies `AuthLog` rows whose `nUniqID` is not yet in `AuthLogOut`), and `ResetLobbySvr` (inserts unarchived `nUniqID` values filtered by `nLobbySvrID`).
 
-- Composite primary key spans 5 columns `(idx, nUniqID, chAccount, tDisconnect, nLobbySvrID)` (`PRIMARY KEY CLUSTERED` in SMO DDL).
+- Composite primary key spans 5 columns `(idx, nUniqID, chAccount, tDisconnect, nLobbySvrID)` (`PRIMARY KEY CLUSTERED`).
 
-- **Columns:** 10 | **Rows in 2014 backup:** 191
-- **Declared primary key:** `idx`, `nUniqID`, `chAccount`, `tDisconnect`, `nLobbySvrID`
-- **Non-PK indexes (non-unique):** `IX_AuthLogOut` (`idx`, `chAccount`, `tDisconnect`, `chCharName`)
-- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `NewSetAuthLogOutChar`, `ResetAuthLog`, `ResetLobbySvr`; binaries containing `EXEC` strings for one or more of those procs: `LMSvr.exe`, `LobbySvr.exe` (check DSN routing per proc — some procs live in another DB)
+- **Columns:** 10
+- **Declared primary key:** `idx`, `chAccount`, `tDisconnect`, `nUniqID`, `nLobbySvrID` (`PK_AuthLogOut`, CLUSTERED)
+- **Non-PK indexes:** `IX_AuthLogOut` (`idx`, `chAccount`, `tDisconnect`, `chCharName`, NONCLUSTERED)
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
@@ -93,21 +77,20 @@ Closed / archived login-session audit table. Receives closed session records fro
 | `chAccount` | `nvarchar(50)` | NOT NULL | `'noname'` | PK | Archived account name (`chAccount`, `nvarchar(50)`, default `'noname'`, part of composite PK). Written by `NewSetAuthLogOutChar` or copied by `ResetAuthLog`/`ResetLobbySvr`. |
 | `chCharName` | `nvarchar(50)` | NULL | — | — | Archived character name (`chCharName`, `nvarchar(50)`, nullable). Character name at close (or `N''` if session closed before selecting character). |
 | `chConnectIP` | `varchar(32)` | NULL | — | — | Archived client IP (`chConnectIP`, `varchar(32)`, nullable). `ResetLobbySvr` insert leaves it `NULL` (`NewSetAuthLogOutChar` and `ResetAuthLog` supply it). |
-| `tConnect` | `smalldatetime` | NOT NULL | `0` | — | Connect timestamp (`tConnect`, `smalldatetime`, default `0`; not part of PK). Observed `0` (`1900-01-01 00:00:00`) on all 191 rows because neither `NewSetAuthLogOutChar` nor `ResetAuthLog` writes real login time here. |
-| `tDisconnect` | `smalldatetime` | NOT NULL | `0` | PK | Close/archive timestamp (`tDisconnect`, `smalldatetime`, default `0`, part of composite PK). Always a real `GETDATE()` value on all 191 backup rows (when session was closed). |
-| `nPayType` | `int` | NULL | — | — | Archived payment type (`nPayType`, `int`, nullable). `NULL` on all 191 rows in backup (`ResetAuthLog` copies `NULL` from `AuthLog`; `NewSetAuthLogOutChar` inserts `'0'`). |
-| `nPayid` | `int` | NULL | — | — | Archived payment transaction ID (`nPayid`, `int`, nullable). `NULL` on all 191 rows in backup. |
-| `nLobbySvrID` | `int` | NOT NULL | `-1` | PK | Lobby server ID at close (`nLobbySvrID`, `int`, default `-1`, part of composite PK). |
+| `tConnect` | `smalldatetime` | NOT NULL | `0` | — | Archived login timestamp (`tConnect`, `smalldatetime`, default `0` = `1900-01-01 00:00:00`): column included in `INSERT` default; note the session-close procedures pass `0` or omit it rather than copying the live `tConnect`. |
+| `tDisconnect` | `smalldatetime` | NOT NULL | `0` | PK | Session close / archive timestamp (`tDisconnect`, `smalldatetime`): set to `GETDATE()` when the session is archived or closed; part of the composite primary key (default `0` = `1900-01-01` in schema). |
+| `nPayType` | `int` | NULL | — | — | Archived payment type (`nPayType`): nullable `int` billing-type code; `ResetAuthLog` copies it from `AuthLog` and `NewSetAuthLogOutChar` writes `'0'`. |
+| `nPayid` | `int` | NULL | — | — | Archived payment/billing transaction ID (`nPayid`): nullable `int` copied from `AuthLog.nPayid` by `ResetAuthLog` (no default). |
+| `nLobbySvrID` | `int` | NOT NULL | `-1` | PK | Numeric lobby group ID recorded when the session was archived (`nLobbySvrID`, `int`, default `-1`, part of composite PK). |
 
 ## Staging & Legacy Korean Tables
 
 ### Temp
 
-Account import staging table. Mirrors `AccountMain` fields (`chAccountName` widened to `nvarchar(50)`, `chPassword` `varchar(24)`). Only read by `T3_Test` cursor to copy new accounts into `AccountMain`; no binary inline SQL touches it and no binary `EXEC T3_Test` string exists (run manually via SQL by operators).
+Account-import staging table mirroring `AccountMain` fields (`chAccountName` widened to `nvarchar(50)`, `chPassword` `varchar(24)`). Read by cursor procedure `T3_Test` to copy new accounts into `AccountMain`; run manually via SQL `EXEC T3_Test`.
 
-- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Columns:** 5
 - **Declared primary key:** None declared
-- **Access paths (static SQL / `EXEC` strings):** procs touching this table: `T3_Test`
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
@@ -119,100 +102,95 @@ Account import staging table. Mirrors `AccountMain` fields (`chAccountName` wide
 
 ### Game_Temp
 
-Legacy game-login staging table. Contains login/password columns (`LoginID` `nvarchar(255)`, `Password` `nvarchar(255)`). **Not referenced** by any 1.6 server binary SQL strings or stored procedures — leftover from a legacy/Korean account import or external tool.
+Legacy game-login staging table containing login and password columns (`LoginID`, `Password`, both `nvarchar(255)`). **Not referenced** by the game stored procedures; leftover from early account-import or external tooling.
 
-- **Columns:** 3 | **Rows in 2014 backup:** 4,000
+- **Columns:** 3
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `ID` | `float` | NULL | — | — | Float row ID / sequence (`float`). Observed values `4001.0`–`8000.0` (4,000 rows). Not an integer PK. |
-| `LoginID` | `nvarchar(255)` | NULL | — | — | Login ID string (`nvarchar(255)`). Legacy/staging credential table column (4,000 rows populated; not referenced by 1.6 server SQL strings). |
-| `Password` | `nvarchar(255)` | NULL | — | — | Password string (`nvarchar(255)`). Legacy/staging credential table column (values omitted here; unused by 1.6 server SQL strings). |
+| `ID` | `float` | NULL | — | — | Numeric row identifier (`ID`, `float`): floating-point sequence/ID value used in this legacy staging table. |
+| `LoginID` | `nvarchar(255)` | NULL | — | — | Login ID string (`LoginID`, `nvarchar(255)`): login name column of this legacy staging table (not referenced by stored procedures). |
+| `Password` | `nvarchar(255)` | NULL | — | — | Password string (`Password`, `nvarchar(255)`): password column of this legacy credential staging table. |
 
 ### Login
 
-Legacy Korean account authentication table. Columns resemble a Korean web/game auth schema (`AID`, `ID`, `passwd`, `grade`, `isConfirmed`, `regDate`), no PK. **Unused** by 1.6 Chinese server binaries (`AuthSvr.exe` uses `AccountMain` + procs instead).
+Legacy Korean account-authentication table with Korean web/game auth columns (`AID`, `ID`, `passwd`, `grade`, `isConfirmed`, `regDate`) and no PK constraint. Version 1.6 login uses `AccountMain` with stored procedures instead.
 
-- **Columns:** 7 | **Rows in 2014 backup:** 0
+- **Columns:** 7
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `AID` | `int` | NOT NULL | — | — | Numeric account ID (`int`, `NOT NULL`). Legacy Korean `Login` table numeric account key (0 rows in backup, no PK, unused by 1.6 CHN server binaries). |
+| `AID` | `int` | NOT NULL | — | — | Numeric account identifier (`AID`, `int`, `NOT NULL`): numeric account key column of the legacy `Login` table. |
 | `ID` | `varchar(64)` | NOT NULL | — | — | Login ID string (`varchar(64)`, `NOT NULL`). Account name in legacy `Login` table (different from `Game_Temp.ID` which is `float`). |
-| `passwd` | `varchar(64)` | NOT NULL | — | — | Password string (`varchar(64)`, `NOT NULL`). Legacy `Login` table password (table empty in backup, unused by 1.6 CHN binaries). |
-| `LastConnecTime` | `varchar(24)` | NULL | — | — | Last connection time stored as text (`varchar(24)`, nullable). Legacy string-formatted timestamp (table empty in backup). |
-| `grade` | `tinyint` | NOT NULL | — | — | Account grade code (`tinyint`, `NOT NULL`, range `0`–`255`). Legacy Korean account grade field; no code in 1.6 CHN binaries reads it (table empty). |
-| `isConfirmed` | `tinyint` | NOT NULL | — | — | Confirmation/activation flag (`tinyint`, `NOT NULL`). Conventionally `0`/`1`, but table is empty and unused by 1.6 CHN binaries, so exact mapping is unverified. |
-| `regDate` | `datetime` | NULL | — | — | Registration timestamp (`datetime`, nullable). Legacy `Login` table registration date (empty in backup). |
+| `passwd` | `varchar(64)` | NOT NULL | — | — | Password string (`passwd`, `varchar(64)`, `NOT NULL`): plain-text password column of the legacy `Login` table. |
+| `LastConnecTime` | `varchar(24)` | NULL | — | — | Last connection time as text (`LastConnecTime`, `varchar(24)`): string-formatted last-login timestamp column in the legacy `Login` table. |
+| `grade` | `tinyint` | NOT NULL | — | — | Account grade code (`grade`, `tinyint`, `NOT NULL`): numeric account tier/grade value from `0` to `255` in the legacy `Login` table schema. |
+| `isConfirmed` | `tinyint` | NOT NULL | — | — | Confirmation flag (`isConfirmed`, `tinyint`, `NOT NULL`): boolean-style tinyint flag column (`0`/`1` convention) in the legacy `Login` schema. |
+| `regDate` | `datetime` | NULL | — | — | Registration timestamp (`regDate`, `datetime`): optional date/time when the account was registered in the legacy `Login` schema. |
 
 ### OGB_TB_LOGIN_LOG
 
-Legacy Korean OGB billing/gateway login log table (no PK). Identical 5-column structure in `authsvr` and `heatsvr`. Not referenced by any 1.6 Chinese server binary SQL strings or game stored procedures.
+Legacy Korean OGB billing/gateway login log table (no PK). Its 5-column layout is identical in `authsvr` and `heatsvr`. Not referenced by the 1.6 game stored procedures.
 
-- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Columns:** 5
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | Record serial number (`decimal(18,0)`, `NOT NULL`). Numeric sequence identifier in the legacy Korean OGB login-log table (no PK declared; table empty in backup, 0 rows). |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | User/account ID string (`varchar(64)`, `NOT NULL`). Account login ID recorded by Korean OGB billing/auth gateway (not `authsvr.AccountMain` UTF-16 column directly; tables empty and unused by 1.6 CHN binaries). |
-| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`datetime`, `NOT NULL`). Time of login/logout event in the legacy OGB log table (empty in backup). |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP string (`varchar(20)`, `NOT NULL`). IP address of the user for the OGB login/logout record (empty table in backup). |
-| `status` | `int` | NULL | — | — | OGB billing/auth status code (`int`, nullable). Result/status code attached to the OGB gateway event (no CHECK constraint; tables empty in backup and not read/written by 1.6 CHN server SQL strings). |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB record serial number (`serial`, `decimal(18,0)`, `NOT NULL`): numeric sequence identifier for a row in a legacy OGB billing log table. |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB user ID string (`user_id`, `varchar(64)`, `NOT NULL`): account identifier string recorded by the legacy OGB gateway tables. |
+| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`time`, `datetime`, `NOT NULL`): date and time when the logged OGB login or logout event occurred. |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | User IP address string (`user_ip`, `varchar(20)`, `NOT NULL`): client IP text recorded for the legacy OGB gateway event. |
+| `status` | `int` | NULL | — | — | OGB status code (`status`, `int`): nullable integer status/result code recorded for a legacy OGB login or logout gateway event. |
 
 ### OGB_TB_LOGIN_LOGOUT_LOG
 
-Legacy Korean OGB login+logout combined log table (no PK). Same OGB schema as `OGB_TB_LOGIN_LOG`; unused by 1.6 Chinese binaries.
+Legacy Korean OGB combined login/logout log table (no PK). Same 5-column OGB layout as `OGB_TB_LOGIN_LOG`; unused by 1.6 procedures.
 
-- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Columns:** 5
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | Record serial number (`decimal(18,0)`, `NOT NULL`). Numeric sequence identifier in the legacy Korean OGB login-log table (no PK declared; table empty in backup, 0 rows). |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | User/account ID string (`varchar(64)`, `NOT NULL`). Account login ID recorded by Korean OGB billing/auth gateway (not `authsvr.AccountMain` UTF-16 column directly; tables empty and unused by 1.6 CHN binaries). |
-| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`datetime`, `NOT NULL`). Time of login/logout event in the legacy OGB log table (empty in backup). |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP string (`varchar(20)`, `NOT NULL`). IP address of the user for the OGB login/logout record (empty table in backup). |
-| `status` | `int` | NULL | — | — | OGB billing/auth status code (`int`, nullable). Result/status code attached to the OGB gateway event (no CHECK constraint; tables empty in backup and not read/written by 1.6 CHN server SQL strings). |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB record serial number (`serial`, `decimal(18,0)`, `NOT NULL`): numeric sequence identifier for a row in a legacy OGB billing log table. |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB user ID string (`user_id`, `varchar(64)`, `NOT NULL`): account identifier string recorded by the legacy OGB gateway tables. |
+| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`time`, `datetime`, `NOT NULL`): date and time when the logged OGB login or logout event occurred. |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | User IP address string (`user_ip`, `varchar(20)`, `NOT NULL`): client IP text recorded for the legacy OGB gateway event. |
+| `status` | `int` | NULL | — | — | OGB status code (`status`, `int`): nullable integer status/result code recorded for a legacy OGB login or logout gateway event. |
 
 ### OGB_TB_LOGOUT_LOG
 
-Legacy Korean OGB logout-only log table (no PK). Same OGB schema as `OGB_TB_LOGIN_LOG`; unused by 1.6 Chinese binaries.
+Legacy Korean OGB logout-only log table (no PK). Shares the same OGB column layout and is unused by 1.6 procedures.
 
-- **Columns:** 5 | **Rows in 2014 backup:** 0
+- **Columns:** 5
 - **Declared primary key:** None declared
-- **Access paths found in binaries:** none (no direct inline SQL or `EXEC` strings in 1.6 `.exe` files — written/read externally or unused in this build).
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `serial` | `decimal(18,0)` | NOT NULL | — | — | Record serial number (`decimal(18,0)`, `NOT NULL`). Numeric sequence identifier in the legacy Korean OGB login-log table (no PK declared; table empty in backup, 0 rows). |
-| `user_id` | `varchar(64)` | NOT NULL | — | — | User/account ID string (`varchar(64)`, `NOT NULL`). Account login ID recorded by Korean OGB billing/auth gateway (not `authsvr.AccountMain` UTF-16 column directly; tables empty and unused by 1.6 CHN binaries). |
-| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`datetime`, `NOT NULL`). Time of login/logout event in the legacy OGB log table (empty in backup). |
-| `user_ip` | `varchar(20)` | NOT NULL | — | — | Client IP string (`varchar(20)`, `NOT NULL`). IP address of the user for the OGB login/logout record (empty table in backup). |
-| `status` | `int` | NULL | — | — | OGB billing/auth status code (`int`, nullable). Result/status code attached to the OGB gateway event (no CHECK constraint; tables empty in backup and not read/written by 1.6 CHN server SQL strings). |
+| `serial` | `decimal(18,0)` | NOT NULL | — | — | OGB record serial number (`serial`, `decimal(18,0)`, `NOT NULL`): numeric sequence identifier for a row in a legacy OGB billing log table. |
+| `user_id` | `varchar(64)` | NOT NULL | — | — | OGB user ID string (`user_id`, `varchar(64)`, `NOT NULL`): account identifier string recorded by the legacy OGB gateway tables. |
+| `time` | `datetime` | NOT NULL | — | — | Event timestamp (`time`, `datetime`, `NOT NULL`): date and time when the logged OGB login or logout event occurred. |
+| `user_ip` | `varchar(20)` | NOT NULL | — | — | User IP address string (`user_ip`, `varchar(20)`, `NOT NULL`): client IP text recorded for the legacy OGB gateway event. |
+| `status` | `int` | NULL | — | — | OGB status code (`status`, `int`): nullable integer status/result code recorded for a legacy OGB login or logout gateway event. |
 
-## Referenced by Procs but Missing from Backup
+## Referenced by Procedures but Absent from `db/authsvr_2014.bak`
 
-The table below is absent from `db/authsvr_2014.bak`. Column types are marked as inferred from SQL literals; nullability (`unknown` / `未知`), `Default` (`—`) and `Key` (`—`) are unknown because no table metadata exists.
+The table below is referenced by `CallDacom` SQL but does not exist in `db/authsvr_2014.bak`. Column types are inferred from SQL literal usage (`inferred`); `Null` (`unknown` / `未知`), `Default` (`—`) and `Key` (`—`) cannot be read from table metadata because the table has no catalog entry.
 
 ### em_tran
 
-Korean EMS/SMS gateway transmission queue table **referenced by `authsvr.CallDacom` proc but absent from `db/authsvr_2014.bak`**. Columns and values below are taken directly from `CallDacom`'s `INSERT INTO AuthSvr.em_tran(tran_phone, tran_callback, tran_status, tran_date, tran_msg)` statements (types are inferred from literal usage; exact column types cannot be verified because table is missing).
+Korean EMS/SMS gateway transmission queue **referenced by procedure `authsvr.CallDacom` but not present in `db/authsvr_2014.bak`**. Columns below are taken from `CallDacom`'s `INSERT INTO AuthSvr.em_tran(tran_phone, tran_callback, tran_status, tran_date, tran_msg)` statements (types inferred from literal usage).
 
-- `CallDacom` is an SMS-based admin alert (texting hardcoded phone numbers that the server has a problem) rather than billing, and it fails on the first INSERT against the unmodified 2014 backup unless `AuthSvr.em_tran` is created or provided by an SMS gateway database.
+- `CallDacom` inserts SMS admin-alert rows (alerting configured admin phone numbers that the server has a problem). Calling `CallDacom` against a database where `em_tran` does not exist fails at its first `INSERT`.
 
 | Column | Type | Null | Default | Key | Possible values & explanation |
 | --- | --- | --- | --- | --- | --- |
-| `tran_phone` | `varchar/nvarchar (inferred)` | unknown | — | — | Recipient mobile phone number string. Inserted with 11 hardcoded Korean mobile numbers in `CallDacom` (`values('017-...', ...)`). Table `AuthSvr.em_tran` absent from 2014 `authsvr` backup. |
+| `tran_phone` | `varchar/nvarchar (inferred)` | unknown | — | — | Recipient phone number field (`tran_phone`, string type — inferred): recipient number value inserted by procedure `CallDacom` into its `em_tran` target table. Type inferred from SQL string literal; table metadata is not present in `db/*_2014.bak`. |
 | `tran_callback` | `varchar/nvarchar (inferred)` | unknown | — | — | Callback/contact phone number string (`'02-575-2883'` in all `CallDacom` inserts — sender office line). |
 | `tran_status` | `char/varchar (inferred)` | unknown | — | — | SMS transmission status code string (`'1'` inserted by `CallDacom` — queued/ready-to-send status in Korean EMS/SMS gateway tables such as `em_tran`). |
 | `tran_date` | `datetime (inferred)` | unknown | — | — | Enqueue timestamp (`getdate()` inserted by `CallDacom` — time the alert SMS request was queued). |
 | `tran_msg` | `varchar/nvarchar (inferred)` | unknown | — | — | SMS message text. `CallDacom` inserts `서버에 이상이 있습니다` (Korean phrase meaning "there is a problem on the server"). |
 
-All 17 `authsvr` game stored procedures are documented on the [Stored Procedures](/en/database/stored-procedures) page.
+All 17 `authsvr` user stored procedures are documented on the [Stored Procedures](/en/database/stored-procedures) page.
